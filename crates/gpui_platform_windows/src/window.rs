@@ -50,6 +50,7 @@ use crate::util::{
     configure_dwm_dark_mode, get_window_long, logical_point, set_window_long, windows_build_number,
 };
 use crate::window::direct_manipulation::DirectManipulationHandler;
+use gpui::overlay::{OverlayOptions, TaskbarPresence};
 use gpui::*;
 
 pub(crate) use registry::WindowRegistry;
@@ -728,9 +729,15 @@ impl WindowsWindowInner {
         WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_TOOLWINDOW)
     }
 
+    /// Overlays carry `WS_EX_NOACTIVATE` and are never activated, by a click or otherwise.
+    fn never_activates(&self) -> bool {
+        WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_NOACTIVATE)
+    }
+
     fn can_activate(&self) -> bool {
         // SAFETY: Both queries inspect the registered HWND on the UI thread.
         self.is_registered()
+            && !self.never_activates()
             && unsafe {
                 IsWindowVisible(self.hwnd).as_bool() && IsWindowEnabled(self.hwnd).as_bool()
             }
@@ -840,9 +847,17 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
+        let focus = match params.kind {
+            WindowKind::Overlay(_) => false,
+            WindowKind::Normal
+            | WindowKind::PopUp
+            | WindowKind::AnchoredPopup(_)
+            | WindowKind::Floating
+            | WindowKind::Dialog => params.focus,
+        };
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !params.focus {
+        let show = if params.show && !focus {
             SW_SHOWNA
         } else {
             SW_SHOW
@@ -875,7 +890,7 @@ impl WindowResources {
         );
         register_window_class(self.icon);
         let owner = match params.kind {
-            WindowKind::Normal | WindowKind::PopUp => None,
+            WindowKind::Normal | WindowKind::PopUp | WindowKind::Overlay(_) => None,
             WindowKind::AnchoredPopup(_) => return Err(popup::PopupNotSupportedError.into()),
             WindowKind::Floating => {
                 // SAFETY: GetActiveWindow only queries the calling UI thread.
@@ -904,34 +919,43 @@ impl WindowResources {
                 .unwrap_or(""),
         );
 
-        let (mut dwexstyle, dwstyle) = if params.kind == WindowKind::PopUp {
-            (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WINDOW_STYLE(0x0))
-        } else {
-            let mut dwstyle = WS_SYSMENU;
+        let (mut dwexstyle, dwstyle) = match &params.kind {
+            WindowKind::Overlay(options) => overlay_styles(*options, params.is_resizable),
+            WindowKind::PopUp => (WS_EX_TOOLWINDOW | WS_EX_TOPMOST, WS_CAPTION),
+            WindowKind::Normal
+            | WindowKind::AnchoredPopup(_)
+            | WindowKind::Floating
+            | WindowKind::Dialog => {
+                let mut dwstyle = WS_SYSMENU;
 
-            if params.is_resizable {
-                dwstyle |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+                if params.is_resizable {
+                    dwstyle |= WS_THICKFRAME | WS_MAXIMIZEBOX;
+                }
+
+                if params.is_minimizable {
+                    dwstyle |= WS_MINIMIZEBOX;
+                }
+                let dwexstyle = if params.kind == WindowKind::Dialog {
+                    dwstyle |= WS_POPUP | WS_CAPTION;
+                    WS_EX_DLGMODALFRAME
+                } else if owner.is_some() {
+                    dwstyle |= WS_POPUP;
+                    WINDOW_EX_STYLE::default()
+                } else {
+                    WS_EX_APPWINDOW
+                };
+
+                (dwexstyle, dwstyle | WS_CAPTION)
             }
-
-            if params.is_minimizable {
-                dwstyle |= WS_MINIMIZEBOX;
-            }
-            let dwexstyle = if params.kind == WindowKind::Dialog {
-                dwstyle |= WS_POPUP | WS_CAPTION;
-                WS_EX_DLGMODALFRAME
-            } else if owner.is_some() {
-                dwstyle |= WS_POPUP;
-                WINDOW_EX_STYLE::default()
-            } else {
-                WS_EX_APPWINDOW
-            };
-
-            (dwexstyle, dwstyle)
         };
-        let dwstyle = dwstyle | WS_CAPTION | WS_CLIPSIBLINGS;
+        let dwstyle = dwstyle | WS_CLIPSIBLINGS;
         dwexstyle |= WS_EX_WINDOWEDGE;
         if graphics.uses_direct_composition() {
             dwexstyle |= WS_EX_NOREDIRECTIONBITMAP;
+        } else {
+            // Without DirectComposition nothing would draw into an overlay without a
+            // redirection bitmap.
+            dwexstyle &= !WS_EX_NOREDIRECTIONBITMAP;
         }
 
         let hinstance = get_module_handle();
@@ -1023,13 +1047,19 @@ impl WindowResources {
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
-        let is_popup = params.kind == WindowKind::PopUp;
-        if is_popup {
+        let is_borderless = match params.kind {
+            WindowKind::PopUp | WindowKind::Overlay(_) => true,
+            WindowKind::Normal
+            | WindowKind::AnchoredPopup(_)
+            | WindowKind::Floating
+            | WindowKind::Dialog => false,
+        };
+        if is_borderless {
             hide_dwm_border(hwnd, windows_build_number);
         }
         this.place_requested_frame(
             requested_frame,
-            !is_popup && hide_title_bar && windows_build_number >= 22000,
+            !is_borderless && hide_title_bar && windows_build_number >= 22000,
         )
         .log_err();
         if this.state.is_maximized() && target.handle != display.handle {
@@ -1211,7 +1241,11 @@ impl PlatformWindow for WindowsWindow {
                         0,
                         size.width.0 + left + right,
                         size.height.0 + top + bottom,
-                        SWP_NOMOVE,
+                        if this.never_activates() {
+                            SWP_NOMOVE | SWP_NOACTIVATE
+                        } else {
+                            SWP_NOMOVE
+                        },
                     )
                     .context("unable to set window content size")
                     .log_err();
@@ -2445,6 +2479,25 @@ fn visible_frame_rect(hwnd: HWND) -> Result<RECT> {
     Ok(frame)
 }
 
+/// Overlays stay on top and are never activated, whether clicked or shown.
+fn overlay_styles(options: OverlayOptions, is_resizable: bool) -> (WINDOW_EX_STYLE, WINDOW_STYLE) {
+    let OverlayOptions { taskbar } = options;
+    let taskbar = match taskbar {
+        TaskbarPresence::Grouped => WS_EX_APPWINDOW,
+        TaskbarPresence::Hidden => WS_EX_TOOLWINDOW,
+    };
+    let style = if is_resizable {
+        // Lets the overlay be resized from its edges.
+        WS_POPUP | WS_THICKFRAME
+    } else {
+        WS_POPUP
+    };
+    (
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | taskbar,
+        style,
+    )
+}
+
 /// Pop-ups are created as overlapped windows, which Windows 11 outlines with its window border.
 fn hide_dwm_border(hwnd: HWND, windows_build_number: u32) {
     // DWMWA_BORDER_COLOR is available only on Windows 11 (build 22000) or later
@@ -2567,6 +2620,36 @@ mod tests {
     use std::{cell::Cell, path::PathBuf, time::Duration};
     use windows::Win32::UI::Shell::HDROP;
     use windows::Win32::UI::WindowsAndMessaging::{HTCAPTION, HTCLOSE, HTMAXBUTTON, HTMINBUTTON};
+
+    #[test]
+    fn overlay_styles_never_activate() {
+        use super::overlay_styles;
+        use gpui::overlay::{OverlayOptions, TaskbarPresence};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
+            WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
+        };
+
+        let (ex, st) = overlay_styles(
+            OverlayOptions {
+                taskbar: TaskbarPresence::Grouped,
+            },
+            true,
+        );
+        assert!(ex.contains(
+            WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | WS_EX_APPWINDOW
+        ));
+        assert!(!ex.contains(WS_EX_TOOLWINDOW));
+        assert!(st.contains(WS_POPUP | WS_THICKFRAME));
+        let (ex, st) = overlay_styles(
+            OverlayOptions {
+                taskbar: TaskbarPresence::Hidden,
+            },
+            false,
+        );
+        assert!(ex.contains(WS_EX_TOOLWINDOW) && !ex.contains(WS_EX_APPWINDOW));
+        assert!(!st.contains(WS_THICKFRAME));
+    }
 
     #[test]
     fn debug_state_distinguishes_cached_native_and_destroyed_windows() -> anyhow::Result<()> {

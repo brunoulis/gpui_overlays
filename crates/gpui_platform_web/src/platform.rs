@@ -14,7 +14,7 @@ use gpui::{
     ClipboardReadError, ClipboardString, CursorStyle, ForegroundExecutor, GestureTuning,
     PathPromptOptions, Platform, PlatformDisplay, PlatformGestures, PlatformKeyboardLayout,
     PlatformTextSystem, PlatformWindow, ScrollPhysics, Task, WindowAppearance, WindowKind,
-    WindowParams, popup::PopupNotSupportedError,
+    WindowParams, overlay::OverlayNotSupportedError, popup::PopupNotSupportedError,
 };
 use gpui_renderer_wgpu::{PreparedWebGraphics, WebBackendPreference, WgpuContext, wgpu};
 use std::{
@@ -373,6 +373,7 @@ impl Platform for WebPlatform {
         match &params.kind {
             WindowKind::Normal => {}
             WindowKind::AnchoredPopup(_) => return Err(PopupNotSupportedError.into()),
+            WindowKind::Overlay(_) => return Err(OverlayNotSupportedError.into()),
             WindowKind::PopUp => {
                 return Err(WebWindowError::UnsupportedWindowKind("popup windows").into());
             }

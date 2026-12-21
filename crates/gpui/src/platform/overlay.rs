@@ -1,0 +1,29 @@
+use thiserror::Error;
+
+/// Options for a [`WindowKind::Overlay`](crate::WindowKind::Overlay) window.
+///
+/// An overlay floats above normal windows, including full-screen apps, and never becomes the
+/// active (key) window, so the window the user is working in keeps its focus. It is meant for
+/// game and HUD overlays. Overlays are not throttled while inactive, because they never become
+/// active.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OverlayOptions {
+    /// Whether the window appears in the taskbar. Only Windows has a taskbar; other platforms
+    /// ignore it.
+    pub taskbar: TaskbarPresence,
+}
+
+/// Whether an overlay window appears in the Windows taskbar.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TaskbarPresence {
+    /// The window has a taskbar button, grouped with the application's other windows.
+    #[default]
+    Grouped,
+    /// The window has no taskbar button and is left out of Alt+Tab.
+    Hidden,
+}
+
+/// Returned when the current platform has no overlay window implementation.
+#[derive(Debug, Error)]
+#[error("overlay windows are not supported on this platform")]
+pub struct OverlayNotSupportedError;

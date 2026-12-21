@@ -45,6 +45,9 @@ cfg_select! {
 #[expect(missing_docs)]
 pub mod layer_shell;
 
+/// Types for configuring always-on-top windows that never take focus, such as game overlays.
+pub mod overlay;
+
 /// Types for configuring parent-anchored popup windows such as menus, dropdowns and tooltips.
 pub mod popup;
 
@@ -3118,6 +3121,7 @@ pub struct WindowOptions {
     /// The minimum frame interval while inactive without sustained high-rate input.
     ///
     /// Defaults to approximately 30 fps. Set to `None` to disable this limit.
+    /// [`WindowKind::Overlay`] windows ignore it, because they are never active.
     /// The longest applicable interval wins; mandatory platform presentations bypass all limits.
     pub inactive_frame_interval: Option<Duration>,
 
@@ -3349,6 +3353,14 @@ pub enum WindowKind {
     /// A window that appears on top of its parent window and blocks interaction with it
     /// until the modal window is closed
     Dialog,
+
+    /// A window that stays above other windows, including full-screen apps, and never becomes
+    /// active, such as a game overlay. Showing or clicking it leaves focus where it was, even
+    /// with [`WindowOptions::focus`] set.
+    ///
+    /// Supported on macOS and Windows. Other platforms reject it with
+    /// [`overlay::OverlayNotSupportedError`].
+    Overlay(overlay::OverlayOptions),
 }
 
 /// The appearance of the window, as defined by the operating system.

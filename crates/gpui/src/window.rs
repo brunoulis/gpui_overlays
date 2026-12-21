@@ -24,7 +24,8 @@ use crate::{
     SubpixelSprite, Subscription, Task, TextInputConfiguration, TextInputStateChange,
     TextRenderingMode, TextStyle, TextStyleRefinement, ThermalState, TransformationMatrix,
     Underline, UnderlineStyle, WindowAppearance, WindowBackgroundAppearance, WindowBounds,
-    WindowControls, WindowInsets, WindowOptions, WindowParams, WindowTextSystem, WindowVisibility,
+    WindowControls, WindowInsets, WindowKind, WindowOptions, WindowParams, WindowTextSystem,
+    WindowVisibility,
     app::Effect,
     arena::Arena,
     element::PathHash,
@@ -1419,10 +1420,25 @@ impl FramePacer {
     }
 }
 
+/// Overlays never become active, so the inactive frame limit would throttle them forever.
+fn is_overlay(kind: &WindowKind) -> bool {
+    match kind {
+        WindowKind::Overlay(_) => true,
+        WindowKind::Normal
+        | WindowKind::PopUp
+        | WindowKind::AnchoredPopup(_)
+        | WindowKind::Floating
+        | WindowKind::Dialog => false,
+        #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
+        WindowKind::LayerShell(_) => false,
+    }
+}
+
 fn minimum_frame_interval(
     should_throttle: bool,
     inactive_without_high_rate_input: bool,
     inactive_frame_interval: Option<Duration>,
+    is_overlay: bool,
     low_power_frame_interval: Option<Duration>,
     thermal_frame_interval: Option<Duration>,
     thermal_state: ThermalState,
@@ -1433,7 +1449,7 @@ fn minimum_frame_interval(
     }
 
     [
-        inactive_frame_interval.filter(|_| inactive_without_high_rate_input),
+        inactive_frame_interval.filter(|_| inactive_without_high_rate_input && !is_overlay),
         low_power_frame_interval.filter(|_| power_mode == crate::PowerMode::LowPower),
         thermal_frame_interval.filter(|_| {
             matches!(
@@ -1747,6 +1763,7 @@ impl Window {
                 .map(Window::window_bounds);
             default_bounds(active_window_bounds, display.as_deref())
         });
+        let is_overlay_window = is_overlay(&kind);
         let mut platform_window = cx.platform.open_window(
             handle,
             WindowParams {
@@ -2045,6 +2062,7 @@ impl Window {
                     should_throttle,
                     inactive_without_high_rate_input,
                     inactive_frame_interval,
+                    is_overlay_window,
                     low_power_frame_interval,
                     thermal_frame_interval,
                     thermal_state,
@@ -2093,6 +2111,7 @@ impl Window {
                         {
                             profiler::journal::FrameSkipReason::AnimationFrameRateLimit
                         } else if inactive_without_high_rate_input
+                            && !is_overlay_window
                             && inactive_frame_interval == min_frame_interval
                         {
                             profiler::journal::FrameSkipReason::InactiveFrameRateLimit
@@ -9844,6 +9863,7 @@ mod tests {
                     true,
                     false,
                     options.inactive_frame_interval,
+                    false,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
                     ThermalState::Nominal,
@@ -9856,6 +9876,7 @@ mod tests {
                     true,
                     false,
                     options.inactive_frame_interval,
+                    false,
                     options.low_power_frame_interval,
                     options.thermal_frame_interval,
                     ThermalState::Serious,
@@ -9884,6 +9905,7 @@ mod tests {
                     true,
                     true,
                     inactive,
+                    false,
                     low_power,
                     thermal,
                     ThermalState::Critical,
@@ -9897,6 +9919,7 @@ mod tests {
                 false,
                 true,
                 long,
+                false,
                 long,
                 long,
                 ThermalState::Critical,
@@ -9904,6 +9927,32 @@ mod tests {
             ),
             None,
         );
+    }
+
+    #[test]
+    fn overlay_windows_ignore_inactive_frame_interval() {
+        use crate::{WindowKind, overlay::OverlayOptions};
+
+        let inactive_interval = Some(Duration::from_millis(33));
+        for (kind, expected) in [
+            (WindowKind::Overlay(OverlayOptions::default()), None),
+            (WindowKind::Normal, inactive_interval),
+        ] {
+            assert_eq!(
+                super::minimum_frame_interval(
+                    true,
+                    true,
+                    inactive_interval,
+                    super::is_overlay(&kind),
+                    None,
+                    None,
+                    ThermalState::Nominal,
+                    crate::PowerMode::Unknown,
+                ),
+                expected,
+                "{kind:?}",
+            );
+        }
     }
 
     #[test]

@@ -19,7 +19,8 @@ use futures::{
 use gpui::{
     AnyWindowHandle, AppLifecyclePhase, ClipboardItem, CursorStyle, ForegroundExecutor,
     PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem,
-    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowParams,
+    PlatformWindow, PowerMode, Result, Task, ThermalState, WindowAppearance, WindowKind,
+    WindowParams, overlay::OverlayNotSupportedError,
 };
 use gpui_platform_apple::{
     AppleActivity, AppleDispatcher, keychain, main_thread_marker,
@@ -240,6 +241,14 @@ impl Platform for IosPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        match options.kind {
+            WindowKind::Overlay(_) => return Err(OverlayNotSupportedError.into()),
+            WindowKind::Normal
+            | WindowKind::PopUp
+            | WindowKind::AnchoredPopup(_)
+            | WindowKind::Floating
+            | WindowKind::Dialog => {}
+        }
         let window_bounds = options.window_bounds;
         let window = Box::new(IosWindow::new(handle, options, &self.0)?);
         window.register();

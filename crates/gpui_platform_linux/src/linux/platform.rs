@@ -32,7 +32,8 @@ use gpui::{
     ActivityGuard, AnyWindowHandle, ClipboardImagePreferences, ClipboardItem, CursorStyle,
     ForegroundExecutor, GraphicalEnvironment, PathPromptOptions, Platform, PlatformDisplay,
     PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result, RunnableVariant,
-    Task, WindowAppearance, WindowButtonLayout, WindowParams, WindowingModes, WindowingRequest,
+    Task, WindowAppearance, WindowButtonLayout, WindowKind, WindowParams, WindowingModes,
+    WindowingRequest, overlay::OverlayNotSupportedError,
 };
 #[cfg(any(feature = "wayland", feature = "x11"))]
 use gpui::{BackgroundExecutor, Pixels, Point, px};
@@ -766,6 +767,11 @@ impl Platform for LinuxPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> anyhow::Result<Box<dyn PlatformWindow>> {
+        // Not an exhaustive match: `WindowKind::LayerShell` follows gpui's `wayland` feature,
+        // which this crate's features don't control.
+        if let WindowKind::Overlay(_) = options.kind {
+            return Err(OverlayNotSupportedError.into());
+        }
         let window_bounds = options.window_bounds;
         let window = self.connection.borrow().open_window(handle, options)?;
         match window_bounds {

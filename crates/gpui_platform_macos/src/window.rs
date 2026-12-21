@@ -83,6 +83,7 @@ static RESTORES_WORKSPACE_AT_LAUNCH_DEFAULT: Once = Once::new();
 
 static mut WINDOW_CLASS: *const AnyClass = ptr::null();
 static mut PANEL_CLASS: *const AnyClass = ptr::null();
+static mut OVERLAY_PANEL_CLASS: *const AnyClass = ptr::null();
 static mut VIEW_CLASS: *const AnyClass = ptr::null();
 static mut BLURRED_VIEW_CLASS: *const AnyClass = ptr::null();
 static mut WINDOW_STATE_ARCHIVER_DELEGATE_CLASS: *const AnyClass = ptr::null();
@@ -105,8 +106,10 @@ pub(crate) enum UserTabbingPreference {
 #[ctor(unsafe)]
 unsafe fn build_classes() {
     unsafe {
-        WINDOW_CLASS = build_window_class(c"GPUIWindow", class!(NSWindow));
-        PANEL_CLASS = build_window_class(c"GPUIPanel", class!(NSPanel));
+        WINDOW_CLASS = build_window_class(c"GPUIWindow", class!(NSWindow), KeyWindow::Allowed);
+        PANEL_CLASS = build_window_class(c"GPUIPanel", class!(NSPanel), KeyWindow::Allowed);
+        OVERLAY_PANEL_CLASS =
+            build_window_class(c"GPUIOverlayPanel", class!(NSPanel), KeyWindow::Refused);
         VIEW_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIView", class!(NSView)).unwrap();
             decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
@@ -422,20 +425,36 @@ pub(crate) unsafe fn set_active_window_cursor_style(style: CursorStyle) {
     }
 }
 
-unsafe fn build_window_class(name: &CStr, superclass: &AnyClass) -> *const AnyClass {
+/// Whether windows of a class can become the key and main window.
+#[derive(Clone, Copy)]
+enum KeyWindow {
+    Allowed,
+    /// For overlays, which must leave focus with the window the user is working in.
+    Refused,
+}
+
+unsafe fn build_window_class(
+    name: &CStr,
+    superclass: &AnyClass,
+    key_window: KeyWindow,
+) -> *const AnyClass {
     unsafe {
         let mut decl = ClassBuilder::new(name, superclass).unwrap();
         decl.add_ivar::<*mut c_void>(WINDOW_STATE_IVAR);
         decl.add_method(sel!(dealloc), dealloc_window as extern "C" fn(_, Sel));
         native_views::add_window_methods(&mut decl);
 
+        let can_become_key = match key_window {
+            KeyWindow::Allowed => yes,
+            KeyWindow::Refused => no,
+        };
         decl.add_method(
             sel!(canBecomeMainWindow),
-            yes as extern "C" fn(_, Sel) -> Bool,
+            can_become_key as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
             sel!(canBecomeKeyWindow),
-            yes as extern "C" fn(_, Sel) -> Bool,
+            can_become_key as extern "C" fn(_, Sel) -> Bool,
         );
         decl.add_method(
             sel!(windowDidResize:),
@@ -1082,6 +1101,7 @@ impl MacWindow {
                 style_mask = NSWindowStyleMask::Titled | NSWindowStyleMask::FullSizeContentView;
             }
 
+            let mut is_overlay = false;
             let native_window: *mut AnyObject = match kind {
                 WindowKind::Normal => {
                     msg_send![WINDOW_CLASS, alloc]
@@ -1094,6 +1114,15 @@ impl MacWindow {
                 }
                 WindowKind::Floating | WindowKind::Dialog => {
                     msg_send![PANEL_CLASS, alloc]
+                }
+                WindowKind::Overlay(_) => {
+                    is_overlay = true;
+                    style_mask =
+                        NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel;
+                    if is_resizable {
+                        style_mask |= NSWindowStyleMask::Resizable;
+                    }
+                    msg_send![OVERLAY_PANEL_CLASS, alloc]
                 }
             };
 
@@ -1390,9 +1419,21 @@ impl MacWindow {
                         sheet_parent = Some(parent);
                     }
                 }
+                WindowKind::Overlay(_) => {
+                    let _: () = msg_send![native_window, setLevel: NSPopUpWindowLevel];
+                    let _: () = msg_send![native_window, setCollectionBehavior: NSWindowCollectionBehavior::CanJoinAllSpaces
+                            | NSWindowCollectionBehavior::FullScreenAuxiliary
+                            | NSWindowCollectionBehavior::Stationary
+                            | NSWindowCollectionBehavior::IgnoresCycle];
+                    let _: () = msg_send![native_window, setHidesOnDeactivate: Bool::NO];
+                    // The background follows `WindowOptions::window_background`, which
+                    // `set_background_appearance` applies after the window opens.
+                    let _: () = msg_send![native_window, setHasShadow: Bool::NO];
+                }
             }
 
             if allows_automatic_window_tabbing
+                && !is_overlay
                 && !main_window.is_null()
                 && main_window != native_window
             {
@@ -1423,7 +1464,12 @@ impl MacWindow {
                 }
             }
 
-            if focus && show {
+            if is_overlay {
+                // Ordering front must not activate the app, even with `focus`.
+                if show {
+                    let _: () = msg_send![native_window, orderFrontRegardless];
+                }
+            } else if focus && show {
                 let _: () =
                     msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
             } else if show {
@@ -2878,6 +2924,7 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
             || msg_send![window, isKindOfClass: PANEL_CLASS]
+            || msg_send![window, isKindOfClass: OVERLAY_PANEL_CLASS]
     }
 }
 
@@ -2946,6 +2993,10 @@ unsafe fn leak_window_state(object: &AnyObject) {
 
 extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
     Bool::YES
+}
+
+extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
+    Bool::NO
 }
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
