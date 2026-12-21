@@ -1,8 +1,17 @@
 use crate::{App, PlatformDispatcher, platform_scheduler::PlatformScheduler};
 use futures::{FutureExt as _, future::LocalBoxFuture};
-use gpui_scheduler::{Scheduler, SessionId, SystemTime};
+use gpui_scheduler::{LocalDispatch, Scheduler, SessionId, SystemTime};
 use gpui_util::{TryFutureExt, TryFutureExtBacktrace};
-use std::{fmt, future::Future, sync::Arc, time::Duration};
+use std::{
+    fmt,
+    future::Future,
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
+    task::Poll,
+    time::Duration,
+};
 
 pub use gpui_scheduler::{
     DedicatedBuilder, DedicatedExecutor, FallibleTask, Instant,
@@ -27,6 +36,9 @@ impl fmt::Debug for BackgroundExecutor {
 #[derive(Clone)]
 pub struct ForegroundExecutor {
     inner: gpui_scheduler::LocalExecutor,
+    /// Set on the `App`'s executor: once the `App` is released, its tasks are
+    /// dropped instead of polled, so their `AsyncApp` never sees a dead app.
+    app_liveness: Option<Weak<()>>,
 }
 
 /// A thread-safe handle for spawning `Send` futures on the main thread.
@@ -363,6 +375,15 @@ impl ForegroundExecutor {
     pub(crate) fn for_session(scheduler: Arc<dyn Scheduler>, session_id: SessionId) -> Self {
         Self {
             inner: SchedulerLocalExecutor::for_session(scheduler, session_id),
+            app_liveness: None,
+        }
+    }
+
+    /// Returns a handle whose tasks are cancelled once `app_liveness` has no strong references.
+    pub(crate) fn cancelled_after_release(&self, app_liveness: Weak<()>) -> Self {
+        Self {
+            inner: self.inner.clone(),
+            app_liveness: Some(app_liveness),
         }
     }
 
@@ -378,7 +399,50 @@ impl ForegroundExecutor {
     // Keep the scheduler generic over the output, not over each caller's future.
     #[track_caller]
     pub(crate) fn spawn_boxed<R: 'static>(&self, future: LocalBoxFuture<'static, R>) -> Task<R> {
-        self.inner.spawn(future)
+        self.spawn_local(future, LocalDispatch::Normal)
+    }
+
+    #[track_caller]
+    fn spawn_local<R: 'static>(
+        &self,
+        mut future: LocalBoxFuture<'static, R>,
+        policy: LocalDispatch,
+    ) -> Task<R> {
+        let Some(app_liveness) = self.app_liveness.clone() else {
+            return match policy {
+                LocalDispatch::Normal => self.inner.spawn(future),
+                LocalDispatch::WhenIdle { timeout } => self.inner.spawn_when_idle(timeout, future),
+            };
+        };
+        // The runnable may already be queued on the platform when the app is
+        // released, so check again on every poll, on every backend.
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_requested = cancel.clone();
+        let future = futures::future::poll_fn(move |cx| {
+            if app_liveness.strong_count() == 0 {
+                // A wake during the poll makes `run` reschedule the runnable
+                // once the poll returns, on this thread and outside any lock.
+                cancel_requested.store(true, Ordering::Relaxed);
+                cx.waker().wake_by_ref();
+                return Poll::Pending;
+            }
+            future.as_mut().poll(cx)
+        });
+        let scheduler = Arc::downgrade(self.scheduler());
+        let session_id = self.inner.session_id();
+        self.inner.spawn_with_dispatch(future, move |runnable| {
+            let Some(scheduler) = scheduler.upgrade() else {
+                return;
+            };
+            // Dropping the runnable cancels the task and drops its future. Only
+            // the reschedule requested by the poll above may do it: other wakes
+            // can come from any thread, or while the waker holds a lock that
+            // the future's drop needs.
+            if cancel.load(Ordering::Relaxed) {
+                return;
+            }
+            scheduler.schedule_local(session_id, runnable, policy);
+        })
     }
 
     /// Enqueues the given Task to run on the main thread with the given priority.
@@ -392,7 +456,7 @@ impl ForegroundExecutor {
         R: 'static,
     {
         // Priority is ignored for foreground tasks - they run in order on the main thread
-        self.inner.spawn(future)
+        self.spawn_boxed(future.boxed_local())
     }
 
     /// On platforms with dedicated support, enqueues the given future to run
@@ -413,7 +477,7 @@ impl ForegroundExecutor {
     where
         R: 'static,
     {
-        self.inner.spawn_when_idle(timeout, future.boxed_local())
+        self.spawn_local(future.boxed_local(), LocalDispatch::WhenIdle { timeout })
     }
 
     /// The time remaining in the current idle slice, when called from a task
@@ -685,5 +749,50 @@ mod test {
             *task_ran.borrow(),
             "Task should run normally when app is alive"
         );
+    }
+
+    #[test]
+    fn test_task_cancelled_when_app_dropped() {
+        let (dispatcher, _background_executor, app) = create_test_app();
+        let app_weak = Rc::downgrade(&app);
+        let captured = Rc::new(());
+        let updated = Rc::new(RefCell::new(0));
+
+        // A task that is suspended at an await when the app is released...
+        let (tx, rx) = futures::channel::oneshot::channel::<()>();
+        let suspended = app.borrow().spawn({
+            let captured = captured.clone();
+            let updated = updated.clone();
+            async move |cx| {
+                rx.await.ok();
+                cx.update(|_| *updated.borrow_mut() += 1);
+                drop(captured);
+            }
+        });
+        dispatcher.run_until_parked();
+
+        // ...and one still queued, like a window's `on_close` task.
+        let queued = app.borrow().spawn({
+            let captured = captured.clone();
+            let updated = updated.clone();
+            async move |cx| {
+                cx.update(|_| *updated.borrow_mut() += 1);
+                drop(captured);
+            }
+        });
+
+        drop(app);
+        assert!(app_weak.upgrade().is_none(), "App should have been dropped");
+        tx.send(()).unwrap();
+        dispatcher.run_until_parked();
+
+        assert_eq!(*updated.borrow(), 0, "a task of a released app ran");
+        assert_eq!(
+            Rc::strong_count(&captured),
+            1,
+            "cancelled futures must be dropped"
+        );
+        assert_eq!(suspended.fallible().now_or_never(), Some(None));
+        assert_eq!(queued.fallible().now_or_never(), Some(None));
     }
 }

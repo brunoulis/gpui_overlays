@@ -17,7 +17,7 @@ use super::{Context, WeakEntity};
 ///
 /// Internally, this holds a weak reference to an `App`. Methods will panic if the app has been dropped,
 /// but this should not happen in practice when using foreground tasks spawned via `cx.spawn()`,
-/// as the executor checks if the app is alive before running each task.
+/// as the app's executor checks if the app is alive before running each task and drops the task if not.
 #[derive(Clone)]
 pub struct AsyncApp {
     pub(crate) app: Weak<AppCell>,

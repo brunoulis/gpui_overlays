@@ -12,7 +12,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 | P7 (Task 12) | 487035cf | local | - |
 | Task 13 (ejemplo `overlay` y cierre) | ff7bb2e1 + f7396934 | local | - |
 | Revisión final (F1–F15) | 04cd592f | local | - |
-| P8 (`TestAppContext::set_asset_source`, para los tests de gpui-kit) | este commit | local | candidato |
+| P8 (`TestAppContext::set_asset_source`, para los tests de gpui-kit) | 98f4d46d | local | candidato |
+| P9 (liveness of foreground tasks after the app is released) | este commit | local | candidato |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
@@ -84,6 +85,7 @@ Cada comando tal como se ejecutó, con su propio flag:
 - Sin la feature `windows-manifest`, el manifiesto del exe tiene que declarar Common Controls v6 y DPI PerMonitorV2.
 - Con `panic = "abort"`, la frontera de panic no tiene efecto.
 - En modo embebido, el anfitrión debe cerrar las ventanas de GPUI antes de soltar el `ApplicationHandle`; si no, GPUI queda envenenado al ejecutar una tarea de cierre.
+- Desde P9, soltar el `ApplicationHandle` es seguro aunque GPUI aún tenga trabajo de cierre de ventanas en cola: las tareas de primer plano de una `App` liberada se descartan en vez de ejecutarse.
 - Las llamadas del anfitrión a GPUI (`ApplicationHandle::update`, closures en la cola principal de GCD) quedan fuera de la frontera de panic:
   un panic ahí llega al anfitrión o, a través del trampolín `extern "C"` de dispatch2, aborta Flutter. Cada llamada pasa por el
   ejecutor de primer plano de GPUI o va envuelta en `gpui::platform_panic_boundary`. Cuando `gpui::platform_poisoned()` es `true`

@@ -1011,6 +1011,8 @@ pub struct App {
     drag: DragState,
     pub(crate) background_executor: BackgroundExecutor,
     pub(crate) foreground_executor: ForegroundExecutor,
+    /// Dropped with the app; `foreground_executor` then cancels its tasks.
+    _liveness: Arc<()>,
     #[cfg(feature = "profiler")]
     foreground_journal: crate::profiler::journal::ForegroundJournal,
     #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
@@ -1126,7 +1128,10 @@ impl App {
         asset_source: Arc<dyn AssetSource>,
         http_client: Arc<dyn HttpClient>,
     ) -> Rc<AppCell> {
-        let foreground_executor = platform.foreground_executor();
+        let liveness = Arc::new(());
+        let foreground_executor = platform
+            .foreground_executor()
+            .cancelled_after_release(Arc::downgrade(&liveness));
         let background_executor = foreground_executor.background_executor();
         assert!(
             background_executor.is_main_thread(),
@@ -1161,6 +1166,7 @@ impl App {
                 image_decoder: Arc::new(crate::DefaultImageDecoder),
                 background_executor,
                 foreground_executor,
+                _liveness: liveness,
                 #[cfg(feature = "profiler")]
                 foreground_journal,
                 #[cfg(all(feature = "profiler", not(target_family = "wasm")))]
