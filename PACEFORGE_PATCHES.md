@@ -11,7 +11,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
 | P7 (Task 12) | 487035cf | local | - |
 | Task 13 (ejemplo `overlay` y cierre) | ff7bb2e1 + f7396934 | local | - |
-| Revisión final (F1–F15) | este commit | local | - |
+| Revisión final (F1–F15) | 04cd592f | local | - |
+| P8 (`TestAppContext::set_asset_source`, para los tests de gpui-kit) | este commit | local | candidato |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:

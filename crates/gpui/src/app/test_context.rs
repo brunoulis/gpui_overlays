@@ -140,6 +140,17 @@ impl TestAppContext {
         self.test_platform.platform_info.set(platform_info);
     }
 
+    /// Replaces the app's asset source, as [`crate::Application::with_assets`] does,
+    /// so tests load assets such as SVG icons by path like production code.
+    ///
+    /// Call this during setup, before any window draws an asset.
+    pub fn set_asset_source(&mut self, asset_source: impl crate::AssetSource) {
+        let asset_source: Arc<dyn crate::AssetSource> = Arc::new(asset_source);
+        let mut app = self.app.borrow_mut();
+        app.svg_renderer = crate::SvgRenderer::new(asset_source.clone(), app.text_system.clone());
+        app.asset_source = asset_source;
+    }
+
     /// Creates a new `TestAppContext`. Usually you can rely on `#[gpui::test]` to do this for you.
     pub fn build(dispatcher: TestDispatcher, fn_name: Option<&'static str>) -> Self {
         let foreground_executor = dispatcher.new_session_executor();
@@ -1254,6 +1265,37 @@ mod tests {
 
     struct StreamEmitter;
     impl EventEmitter<u32> for StreamEmitter {}
+
+    #[gpui::test]
+    fn set_asset_source_serves_svgs_by_path(cx: &mut TestAppContext) {
+        struct Icons;
+        impl crate::AssetSource for Icons {
+            fn load(&self, path: &str) -> crate::Result<Option<std::borrow::Cow<'static, [u8]>>> {
+                Ok((path == "icons/square.svg").then_some(std::borrow::Cow::Borrowed(
+                    br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 16 16"><rect width="16" height="16"/></svg>"#,
+                )))
+            }
+
+            fn list(&self, _: &str) -> crate::Result<Vec<crate::SharedString>> {
+                Ok(Vec::new())
+            }
+        }
+        // What `Window::paint_svg` with no data reads to rasterize an icon.
+        let embedded_size = |cx: &mut TestAppContext| {
+            cx.update(|cx| {
+                cx.svg_renderer
+                    .with_svg(
+                        "icons/square.svg",
+                        crate::svg_renderer::SvgContent::Embedded,
+                        |svg| Ok(svg.intrinsic_size()),
+                    )
+                    .unwrap()
+            })
+        };
+        assert_eq!(embedded_size(cx), None);
+        cx.set_asset_source(Icons);
+        assert_eq!(embedded_size(cx), Some(crate::size(16., 16.)));
+    }
 
     #[gpui::test]
     fn test_window_lookup_during_update(cx: &mut TestAppContext) {
