@@ -22,7 +22,7 @@ use gpui_platform_apple::{
 };
 use gpui_util::{ResultExt, new_std_command};
 use objc2::{
-    Encode, MainThreadMarker, MainThreadOnly, class, msg_send,
+    Encode, MainThreadMarker, MainThreadOnly, Message as _, class, msg_send,
     rc::{Retained, autoreleasepool},
     runtime::{AnyClass, AnyObject, Bool, ClassBuilder, Ivar, Sel},
     sel,
@@ -642,8 +642,8 @@ impl Drop for MacPlatform {
             return;
         };
         // SAFETY: `observer` was added to both centers by `register_embedded_observer`.
-        // Removing it stops new deliveries; clearing the ivar makes a stray one panic inside
-        // `guarded!` instead of reading the freed platform.
+        // Removing it stops new deliveries; clearing the ivar makes work they already queued
+        // through `defer_platform_work` skip the freed platform.
         unsafe {
             NSNotificationCenter::defaultCenter().removeObserver(&observer);
             NSWorkspace::sharedWorkspace()
@@ -1512,10 +1512,14 @@ impl Platform for MacPlatform {
 }
 
 unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
+    unsafe { live_mac_platform(object) }.expect("platform ivar is null")
+}
+
+/// The platform `object`'s ivar points at, or `None` once it has been cleared.
+unsafe fn live_mac_platform(object: &AnyObject) -> Option<&MacPlatform> {
     unsafe {
         let platform_ptr = *mac_platform_ivar(object).load::<*mut c_void>(object);
-        assert!(!platform_ptr.is_null());
-        &*(platform_ptr as *const MacPlatform)
+        (platform_ptr as *const MacPlatform).as_ref()
     }
 }
 
@@ -1693,26 +1697,17 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
         // Defer to the next run loop iteration to avoid re-entrant borrows of the App RefCell,
         // as NSNotificationCenter delivers this notification synchronously and it may fire while
         // the App is already borrowed (same pattern as quit() above).
-        let platform = unsafe { get_mac_platform(this) };
-        let platform_ptr = platform as *const MacPlatform as *mut c_void;
-        unsafe {
-            DispatchQueue::main().exec_async_f(platform_ptr, on_screen_parameters_change);
-        }
-
-        extern "C" fn on_screen_parameters_change(context: *mut c_void) {
-            guarded!((), {
-                let platform = unsafe { &*(context as *const MacPlatform) };
-                let callback = platform.0.lock().on_displays_changed.take();
-                if let Some(mut callback) = callback {
-                    callback();
-                    platform
-                        .0
-                        .lock()
-                        .on_displays_changed
-                        .get_or_insert(callback);
-                }
-            })
-        }
+        defer_platform_work(this, |platform| {
+            let callback = platform.0.lock().on_displays_changed.take();
+            if let Some(mut callback) = callback {
+                callback();
+                platform
+                    .0
+                    .lock()
+                    .on_displays_changed
+                    .get_or_insert(callback);
+            }
+        });
     })
 }
 
@@ -1721,52 +1716,61 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
 // observers return, so the block runs before it suspends.
 extern "C-unwind" fn on_system_sleep(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     guarded!((), {
-        // SAFETY: this is the app delegate or the embedded observer, both carrying MAC_PLATFORM_IVAR.
-        let platform = unsafe { get_mac_platform(this) };
-        let platform_ptr = platform as *const MacPlatform as *mut c_void;
-        // SAFETY: platform lives for the process lifetime while callbacks are registered.
-        unsafe {
-            DispatchQueue::main().exec_async_f(platform_ptr, on_system_sleep);
-        }
-
-        extern "C" fn on_system_sleep(context: *mut c_void) {
-            guarded!((), {
-                // SAFETY: context is the MacPlatform pointer queued above.
-                let platform = unsafe { &*(context as *const MacPlatform) };
-                let mut lock = platform.0.lock();
-                if let Some(mut callback) = lock.on_system_sleep.take() {
-                    drop(lock);
-                    callback();
-                    platform.0.lock().on_system_sleep.get_or_insert(callback);
-                }
-            })
-        }
+        defer_platform_work(this, |platform| {
+            let mut lock = platform.0.lock();
+            if let Some(mut callback) = lock.on_system_sleep.take() {
+                drop(lock);
+                callback();
+                platform.0.lock().on_system_sleep.get_or_insert(callback);
+            }
+        });
     })
 }
 
 extern "C-unwind" fn on_system_wake(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     guarded!((), {
-        // SAFETY: this is the app delegate or the embedded observer, both carrying MAC_PLATFORM_IVAR.
-        let platform = unsafe { get_mac_platform(this) };
-        let platform_ptr = platform as *const MacPlatform as *mut c_void;
-        // SAFETY: platform lives for the process lifetime while callbacks are registered.
-        unsafe {
-            DispatchQueue::main().exec_async_f(platform_ptr, on_system_wake);
-        }
-
-        extern "C" fn on_system_wake(context: *mut c_void) {
-            guarded!((), {
-                // SAFETY: context is the MacPlatform pointer queued above.
-                let platform = unsafe { &*(context as *const MacPlatform) };
-                let mut lock = platform.0.lock();
-                if let Some(mut callback) = lock.on_system_wake.take() {
-                    drop(lock);
-                    callback();
-                    platform.0.lock().on_system_wake.get_or_insert(callback);
-                }
-            })
-        }
+        defer_platform_work(this, |platform| {
+            let mut lock = platform.0.lock();
+            if let Some(mut callback) = lock.on_system_wake.take() {
+                drop(lock);
+                callback();
+                platform.0.lock().on_system_wake.get_or_insert(callback);
+            }
+        });
     })
+}
+
+/// Runs `work` on a later main-queue turn with the platform `observer` points at.
+///
+/// The queued work holds the observer, not the platform, and reads its ivar when it runs. An
+/// embedded platform's `Drop` clears that ivar, so work queued before the host dropped it is
+/// skipped instead of reaching freed memory.
+fn defer_platform_work(observer: &AnyObject, work: fn(&MacPlatform)) {
+    struct Deferred {
+        observer: Retained<AnyObject>,
+        work: fn(&MacPlatform),
+    }
+
+    extern "C" fn run(context: *mut c_void) {
+        // SAFETY: `context` is the box leaked below, and the main queue runs this once.
+        let deferred = unsafe { Box::from_raw(context.cast::<Deferred>()) };
+        guarded!((), {
+            // SAFETY: the observer is the app delegate or the embedded observer, both
+            // carrying MAC_PLATFORM_IVAR, and it is only accessed on the main thread.
+            if let Some(platform) = unsafe { live_mac_platform(&deferred.observer) } {
+                (deferred.work)(platform);
+            }
+        })
+    }
+
+    let deferred = Box::new(Deferred {
+        observer: observer.retain(),
+        work,
+    });
+    // SAFETY: `run` takes back ownership of the box exactly once.
+    unsafe {
+        DispatchQueue::main().exec_async_f(Box::into_raw(deferred).cast(), run);
+    }
 }
 
 extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls: *mut AnyObject) {

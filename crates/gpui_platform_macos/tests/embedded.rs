@@ -55,6 +55,16 @@ mod embedded {
         }
     }
 
+    fn post_screen_parameters_change() {
+        // SAFETY: posts a notification with no object on the default center.
+        unsafe {
+            NSNotificationCenter::defaultCenter().postNotificationName_object(
+                &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
+                None,
+            );
+        }
+    }
+
     fn pump_once() {
         // SAFETY: called on the main thread with the run loop's own default mode.
         unsafe { CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.01, 0) };
@@ -103,6 +113,8 @@ mod embedded {
             let screens_changed = screens_changed.clone();
             move || screens_changed.set(screens_changed.get() + 1)
         }));
+        // From here on the app owns the only reference, so dropping its handle drops the platform.
+        drop(platform);
 
         let launched = Rc::new(Cell::new(false));
         let (frame_tx, mut frame_rx) = oneshot::channel();
@@ -149,13 +161,7 @@ mod embedded {
         );
 
         let before = screens_changed.get();
-        // SAFETY: posts a notification with no object on the default center.
-        unsafe {
-            NSNotificationCenter::defaultCenter().postNotificationName_object(
-                &NSString::from_str("NSApplicationDidChangeScreenParametersNotification"),
-                None,
-            );
-        }
+        post_screen_parameters_change();
         pump_until(|| screens_changed.get() > before, "GPUI's screen observer");
 
         handle.update(|cx| cx.quit());
@@ -164,6 +170,37 @@ mod embedded {
         check(
             !TERMINATE_REQUESTED.load(Ordering::SeqCst),
             "cx.quit() asked the host application to terminate",
+        );
+
+        // Close GPUI's window first: its close handler needs the app to still be alive.
+        handle.update(|cx| {
+            for window in cx.windows() {
+                let _ = window.update(cx, |_, window, _| window.remove_window());
+            }
+        });
+        pump_until(
+            || handle.update(|cx| cx.windows().is_empty()),
+            "the window to close",
+        );
+        pump_once();
+
+        // The host drops GPUI while the observer's work is still queued on the main queue.
+        let before = screens_changed.get();
+        post_screen_parameters_change();
+        drop(handle);
+        // The platform owns the counter's callback, so this shows the platform is gone.
+        check(
+            Rc::strong_count(&screens_changed) == 1,
+            "dropping the handle did not drop the platform",
+        );
+        pump_once();
+        check(
+            screens_changed.get() == before,
+            "queued observer work ran after the platform was dropped",
+        );
+        check(
+            !gpui::platform_poisoned(),
+            "queued observer work panicked after the platform was dropped",
         );
 
         app.stop(None);
