@@ -24,17 +24,19 @@ Medida sobre la base sin parches (a923622d), 2026-12-21:
   Sin `runtime_shaders` falla por entorno (falta el Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain`), no por el código.
 - Windows: `cargo check -p gpui_platform -p gpui_platform_windows --target x86_64-pc-windows-msvc` → **falla de base** (entorno):
   `crates/gpui_platform_windows/build.rs:15` panic `NotAttempted("llvm-rc")`; falta `llvm-rc` en esta máquina.
-  Pendiente: instalar llvm (`llvm-rc`) para poder comprobar el target; hasta entonces, «pending Windows QA».
+  Resuelto el 2026-12-21: `llvm-rc` está en `/opt/homebrew/opt/llvm/bin` (ver «Cómo comprobar en este Mac»).
 
 ## Cómo comprobar en este Mac
-Faltan el Metal Toolchain y `llvm-rc`, así que se usan estas rutas:
+Falta el Metal Toolchain, así que se usan estas rutas:
 
 - macOS: `cargo check -p gpui_platform --features runtime_shaders`
 - Windows sin manifiesto (no necesita `llvm-rc`):
   - `cargo check -p gpui_platform --target x86_64-pc-windows-msvc --no-default-features`
   - `cargo check -p gpui_platform_windows --target x86_64-pc-windows-msvc --no-default-features --features gpui/default,d3d11`
 
-Con `windows-manifest` activo (por defecto) el build de Windows incrusta el manifiesto y falla aquí: pending Windows QA.
+Con `windows-manifest` activo (por defecto) el build script necesita `llvm-rc`, que no está en el PATH por defecto:
+`PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo check -p gpui_platform -p gpui_platform_windows --target x86_64-pc-windows-msvc`
+(también `--tests` con `-p gpui_platform_windows`, y `-p gpui --example overlay`) → verde el 2026-12-21 en `865a1430`.
 
 ## Ejemplo `overlay` y verificación manual (macOS)
 Ejemplo: `crates/gpui/examples/overlay.rs` (overlay transparente de 320×120 con contador a 60 FPS y botón «Clic aquí»,
@@ -77,9 +79,10 @@ Cada comando tal como se ejecutó, con su propio flag:
 - `./script/release-notes check` → verde (273 notas).
 - Windows (manifest-free): `cargo check -p gpui_platform_windows --no-default-features --features gpui/default,d3d11 --target x86_64-pc-windows-msvc`,
   `cargo check -p gpui_platform --no-default-features --target x86_64-pc-windows-msvc` y clippy de `gpui_platform_windows` con `-D warnings` → verdes.
-- **Limitación de entorno:** `cargo check --workspace --target x86_64-pc-windows-msvc --tests` no pasa en este Mac:
-  falla el build script de `alloca v0.4.0` (`malloc.h` no encontrado, compilador C de macOS sin cabeceras de MSVC) y, sin ello,
-  el build script del manifiesto necesita `llvm-rc`. No es un fallo del código; pendiente de QA en Windows.
+- Workspace entero para Windows: `cargo check --target ...` a secas falla en el build script de `alloca v0.4.0` (`malloc.h`; el
+  compilador C de macOS no trae cabeceras de MSVC). Con `cargo xwin`, que las trae, y `llvm-rc` en el PATH pasa:
+  `PATH="/opt/homebrew/opt/llvm/bin:$PATH" cargo xwin check --workspace --target x86_64-pc-windows-msvc --tests` → verde, sin avisos,
+  el 2026-12-21 en `865a1430`. Compilar no es ver: el comportamiento sigue pendiente de QA en Windows.
 
 ## Notas para anfitriones
 - En un proceso ajeno (p. ej. Flutter) no se llama a `set_app_identity`, porque cambia el AppUserModelID de todo el proceso.
