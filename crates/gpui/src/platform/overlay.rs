@@ -16,6 +16,10 @@ pub struct OverlayOptions {
 }
 
 /// When an overlay's frames reach the screen.
+///
+/// Windows presents every window with sync interval 0, which the compositor
+/// shows at its next composition, so on Windows both values behave like
+/// [`Immediate`](Self::Immediate).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum OverlayPresentation {
     /// Frames reach the screen at the display's next refresh.
@@ -27,8 +31,7 @@ pub enum OverlayPresentation {
     /// [`Window::request_early_frame`](crate::Window::request_early_frame). It
     /// doesn't lower the latency of an overlay that animates every frame.
     ///
-    /// On macOS this turns off the Metal layer's display sync. Windows presents
-    /// every window this way, so both presentations behave alike there.
+    /// On macOS this turns off the Metal layer's display sync.
     Immediate,
 }
 
