@@ -716,6 +716,8 @@ struct MacWindowState {
     renderer: renderer::Renderer,
     drawable: DrawableRequest,
     request_frame_callback: Option<Box<dyn FnMut(RequestFrameOptions)>>,
+    /// Whether an early-frame task is queued, so requests coalesce into one.
+    early_frame_queued: bool,
     event_callback: Option<Box<dyn FnMut(PlatformInput) -> gpui::DispatchEventResult>>,
     activate_callback: Option<Box<dyn FnMut(bool)>>,
     hovered: bool,
@@ -1263,6 +1265,7 @@ impl MacWindow {
                     renderer,
                     drawable: DrawableRequest::default(),
                     request_frame_callback: None,
+                    early_frame_queued: false,
                     event_callback: None,
                     activate_callback: None,
                     hovered: false,
@@ -2624,6 +2627,32 @@ impl PlatformWindow for MacWindow {
         if let Some(view_link) = &self.2 {
             view_link.wake();
         }
+    }
+
+    fn request_early_frame(&self) {
+        // A `CVDisplayLink` doesn't track presents per refresh, so an early
+        // draw couldn't keep to one present per interval. Its next tick
+        // delivers the pending frame.
+        if self.2.is_none() {
+            return;
+        }
+        let executor = {
+            let mut lock = self.0.lock();
+            if mem::replace(&mut lock.early_frame_queued, true) {
+                return;
+            }
+            lock.foreground_executor.clone()
+        };
+        let state = Rc::downgrade(&self.0);
+        // A task, not a direct draw: GPUI calls this inside an update.
+        executor
+            .spawn(async move {
+                if let Some(state) = state.upgrade() {
+                    state.lock().early_frame_queued = false;
+                    draw_early(&state);
+                }
+            })
+            .detach();
     }
 
     fn frame_waker(&self) -> Option<Rc<dyn Fn()>> {
@@ -4347,11 +4376,16 @@ fn display_link_frame(window_state: &Rc<Mutex<MacWindowState>>) {
 }
 
 /// Draws immediately after a key press instead of waiting up to a full refresh
-/// for the next `CADisplayLink` tick, as long as GPUI has not already presented
-/// since the previous tick.
+/// for the next `CADisplayLink` tick.
 fn draw_after_input(this: &AnyObject) {
+    // SAFETY: AppKit sends key events to a live GPUI NSView, which carries the window state ivar.
+    draw_early(&unsafe { get_window_state(this) });
+}
+
+/// Delivers the pending frame request now, as long as GPUI asked for a frame
+/// and has not already presented since the previous `CADisplayLink` tick.
+fn draw_early(window_state: &Rc<Mutex<MacWindowState>>) {
     let signal_at = PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
-    let window_state = unsafe { get_window_state(this) };
     let mut lock = window_state.lock();
     let FrameSource::View(view_link) = &lock.frame_source else {
         return;
@@ -4371,7 +4405,7 @@ fn draw_after_input(this: &AnyObject) {
         ..Default::default()
     });
     window_state.lock().request_frame_callback = Some(callback);
-    native_views::check_pointer_after_frame(&window_state);
+    native_views::check_pointer_after_frame(window_state);
 }
 
 extern "C" fn valid_attributes_for_marked_text(_: &AnyObject, _: Sel) -> *mut AnyObject {

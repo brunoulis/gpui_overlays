@@ -1472,6 +1472,12 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
 
     fn draw(&self, scene: &Scene) -> DrawOutcome;
     fn schedule_frame(&self) {}
+    /// Delivers the pending frame request once the current update returns,
+    /// instead of at the next refresh, if the window has not presented in the
+    /// current refresh interval. Without pending frame demand it does nothing.
+    /// Backends that can't draw early leave the frame to the next refresh.
+    /// Never delivers the frame synchronously.
+    fn request_early_frame(&self);
     fn sprite_atlas(&self) -> Rc<dyn PlatformAtlas>;
     fn is_subpixel_rendering_supported(&self) -> bool;
     fn gpu_specs(&self) -> Option<GpuSpecs>;

@@ -1871,6 +1871,10 @@ impl PlatformWindow for X11Window {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    // The refresh timer paces frames and nothing records presents per
+    // interval, so its next tick delivers the frame.
+    fn request_early_frame(&self) {}
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut inner = self.0.state.borrow_mut();
         let inner = &mut *inner;

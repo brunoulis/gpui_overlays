@@ -999,6 +999,10 @@ impl PlatformWindow for IosWindow {
         self.appearance_changed_callback.set(callback);
     }
 
+    // The app's `CADisplayLink` requests every window's frame each refresh and
+    // nothing records presents per interval, so the next tick delivers it.
+    fn request_early_frame(&self) {}
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         self.renderer.lock().draw(scene);
         gpui::DrawOutcome::Presented

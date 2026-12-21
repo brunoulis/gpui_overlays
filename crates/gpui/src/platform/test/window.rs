@@ -886,6 +886,34 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    fn request_early_frame(&self) {
+        let Some(platform) = self.0.lock().platform.upgrade() else {
+            return;
+        };
+        let window = Rc::downgrade(&self.0);
+        platform
+            .foreground_executor()
+            .spawn(async move {
+                let Some(window) = window.upgrade() else {
+                    return;
+                };
+                let mut lock = window.lock();
+                // A window awaiting its frame callback presented this interval;
+                // the scheduled frame serves the demand.
+                if lock.frame_callback_pending {
+                    return;
+                }
+                let Some(mut callback) = lock.request_frame_callback.take() else {
+                    return;
+                };
+                drop(lock);
+                // GPUI's frame request draws only if there is frame demand.
+                callback(RequestFrameOptions::default());
+                window.lock().request_frame_callback = Some(callback);
+            })
+            .detach();
+    }
+
     fn on_input(&self, callback: Box<dyn FnMut(crate::PlatformInput) -> DispatchEventResult>) {
         self.0.lock().input_callback = Some(callback)
     }

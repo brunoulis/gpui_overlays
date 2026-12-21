@@ -3036,6 +3036,24 @@ impl Window {
         self.on_next_frame(move |_, cx| cx.notify(entity));
     }
 
+    /// Delivers this window's pending frame as soon as the current update
+    /// returns, instead of at the next refresh.
+    ///
+    /// Use it for content that changes in response to data from outside GPUI,
+    /// such as a host pushing telemetry, when latency matters: notify the views
+    /// that show the new data, then call this.
+    ///
+    /// - Without pending frame demand, it does nothing. It never dirties the
+    ///   window itself.
+    /// - If the window already presented in the current refresh interval, the
+    ///   frame comes at the next refresh as usual, so a window presents at most
+    ///   once per interval. A window that calls [`Self::request_animation_frame`]
+    ///   every frame presents every refresh, so this can't make it earlier.
+    /// - Platforms that can't draw early deliver the frame at the next refresh.
+    pub fn request_early_frame(&self) {
+        self.platform_window.request_early_frame();
+    }
+
     pub(crate) fn advance_scene_animations(&mut self, cx: &App) {
         let elapsed = cx.background_executor().now() - cx.synced_animation_epoch;
         self.rendered_frame.scene.advance_animations(elapsed);
@@ -13360,6 +13378,111 @@ mod tests {
             cx.update(|window, _| window.set_input_region(region.as_deref()));
             assert_eq!(cx.platform_window().input_region(), region);
         }
+    }
+
+    struct RenderCounter(Rc<Cell<usize>>);
+
+    impl Render for RenderCounter {
+        fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+            self.0.set(self.0.get() + 1);
+            div()
+        }
+    }
+
+    /// Opens an active window and serves its initial frame, so it is idle and
+    /// has not presented in the current refresh interval.
+    fn idle_render_counter(
+        cx: &mut TestAppContext,
+    ) -> (
+        crate::WindowHandle<RenderCounter>,
+        crate::TestWindow,
+        Rc<Cell<usize>>,
+    ) {
+        // Render only in frame requests, as outside tests.
+        cx.app.borrow_mut().mode = crate::app::GpuiMode::Production;
+        let renders = Rc::new(Cell::new(0));
+        let window = cx.add_window({
+            let renders = renders.clone();
+            move |_, _| RenderCounter(renders)
+        });
+        let test_window = cx.platform().expect_window(window.into());
+        // These tests drive frames by hand, so keep the inactive-window frame limit out.
+        test_window.simulate_active_status_change(true);
+        test_window.simulate_frame_request(RequestFrameOptions::default());
+        while test_window.simulate_scheduled_frame() {}
+        cx.run_until_parked();
+        assert!(!test_window.frame_scheduled());
+        (window, test_window, renders)
+    }
+
+    #[gpui::test]
+    fn early_frame_draws_once_the_update_returns(cx: &mut TestAppContext) {
+        let (window, test_window, renders) = idle_render_counter(cx);
+        let (renders_before, draws_before) = (renders.get(), test_window.draw_count());
+
+        window
+            .update(cx, |_, window, cx| {
+                cx.notify();
+                window.request_early_frame();
+            })
+            .unwrap();
+        assert_eq!(
+            renders.get(),
+            renders_before,
+            "the early frame waits for the update to return"
+        );
+        cx.run_until_parked();
+
+        assert_eq!(renders.get(), renders_before + 1);
+        assert_eq!(
+            test_window.draw_count(),
+            draws_before + 1,
+            "the frame is presented without a frame tick"
+        );
+    }
+
+    #[gpui::test]
+    fn early_frame_without_demand_draws_nothing(cx: &mut TestAppContext) {
+        let (window, test_window, renders) = idle_render_counter(cx);
+        let (renders_before, draws_before) = (renders.get(), test_window.draw_count());
+
+        window
+            .update(cx, |_, window, _| window.request_early_frame())
+            .unwrap();
+        cx.run_until_parked();
+
+        assert_eq!(renders.get(), renders_before);
+        assert_eq!(test_window.draw_count(), draws_before);
+        assert!(!test_window.frame_scheduled());
+    }
+
+    #[gpui::test]
+    fn early_frame_after_a_present_waits_for_the_next_frame(cx: &mut TestAppContext) {
+        let (window, test_window, renders) = idle_render_counter(cx);
+        let early = |cx: &mut TestAppContext| {
+            window
+                .update(cx, |_, window, cx| {
+                    cx.notify();
+                    window.request_early_frame();
+                })
+                .unwrap();
+            cx.run_until_parked();
+        };
+
+        let draws_idle = test_window.draw_count();
+        early(cx);
+        assert_eq!(test_window.draw_count(), draws_idle + 1);
+        let (renders_before, draws_before) = (renders.get(), test_window.draw_count());
+        early(cx);
+        assert_eq!(
+            test_window.draw_count(),
+            draws_before,
+            "a window presents at most once per refresh interval"
+        );
+
+        assert!(test_window.simulate_scheduled_frame());
+        assert_eq!(renders.get(), renders_before + 1);
+        assert_eq!(test_window.draw_count(), draws_before + 1);
     }
 }
 

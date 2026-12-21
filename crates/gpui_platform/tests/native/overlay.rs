@@ -1,7 +1,7 @@
-use crate::{desktop::window_options, test, transition::open_with_options};
+use crate::{desktop::window_options, test, transition::open_with_options, window::CountRenders};
 use futures::channel::oneshot;
 use gpui::{
-    AsyncApp, Bounds, EmptyView, Pixels, WindowHandle, WindowKind, WindowOptions,
+    AppContext as _, AsyncApp, Bounds, EmptyView, Pixels, WindowHandle, WindowKind, WindowOptions,
     overlay::OverlayOptions, point, px, size,
 };
 
@@ -37,7 +37,7 @@ async fn wait_until_active(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) {
     }
 }
 
-async fn next_frame(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> bool {
+async fn next_frame<V: 'static>(handle: WindowHandle<V>, cx: &mut AsyncApp) -> bool {
     let (send, frame) = oneshot::channel();
     handle
         .update(cx, |_, window, _| {
@@ -159,4 +159,38 @@ async fn closing_overlay_with_partial_region(cx: &mut AsyncApp) {
         !gpui::platform_poisoned(),
         "a platform callback panicked after the overlay closed"
     );
+}
+
+/// Data pushed into an idle overlay reaches the screen once the update
+/// returns, without waiting for the next display refresh.
+#[test]
+async fn early_frame_draws_before_work_queued_after_it(cx: &mut AsyncApp) {
+    let overlay = cx
+        .open_window(overlay_options(), |_, cx| {
+            cx.new(|_| CountRenders(Default::default()))
+        })
+        .await
+        .unwrap();
+    // A second push checks that coalesced requests don't block later ones.
+    for push in 0..2 {
+        // Frames that draw nothing leave the overlay idle, with no present in
+        // the current refresh interval.
+        for _ in 0..2 {
+            next_frame(overlay, cx).await;
+        }
+        let (renders, before) = overlay
+            .update(cx, |view, window, cx| {
+                cx.notify();
+                window.request_early_frame();
+                window.request_early_frame();
+                (view.0.clone(), view.0.get())
+            })
+            .unwrap();
+        // The early frame was queued during the update, ahead of this task.
+        cx.foreground_executor().spawn(async {}).await;
+        assert!(
+            renders.get() > before,
+            "push {push} waited for the next refresh"
+        );
+    }
 }

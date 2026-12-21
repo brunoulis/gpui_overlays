@@ -56,6 +56,7 @@ impl WindowRegistry {
             handle: hwnd.into(),
             frame_signal: window.state.frame_signal.clone(),
             frame_requested: window.state.frame_requested.clone(),
+            presented: window.state.presented.clone(),
             presentable: AtomicBool::new(false),
         });
         Ok(())
@@ -188,6 +189,7 @@ struct VsyncWindow {
     handle: SafeHwnd,
     frame_signal: Arc<PlatformFrameSignal>,
     frame_requested: Arc<AtomicBool>,
+    presented: Arc<AtomicBool>,
     presentable: AtomicBool,
 }
 
@@ -230,6 +232,8 @@ impl VsyncWindows {
         }
         let mut needs_vsync = false;
         for window in windows.iter() {
+            // A new vsync interval allows one more early frame.
+            window.presented.store(false, Ordering::Relaxed);
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);

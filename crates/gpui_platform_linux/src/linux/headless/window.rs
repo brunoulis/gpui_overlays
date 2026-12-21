@@ -208,6 +208,9 @@ impl PlatformWindow for HeadlessWindow {
 
     fn on_appearance_changed(&self, _callback: Box<dyn FnMut()>) {}
 
+    // Nothing is presented, so there is no latency to save.
+    fn request_early_frame(&self) {}
+
     fn draw(&self, _scene: &Scene) -> gpui::DrawOutcome {
         gpui::DrawOutcome::Presented
     }

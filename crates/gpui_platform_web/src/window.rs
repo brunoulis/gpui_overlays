@@ -1001,6 +1001,10 @@ impl PlatformWindow for WebWindow {
         self.inner.callbacks.borrow_mut().appearance_changed = Some(callback);
     }
 
+    // The browser composites a canvas only at its next rendering opportunity,
+    // which the pending `requestAnimationFrame` already targets.
+    fn request_early_frame(&self) {}
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         if let Some((width, height)) = self.inner.pending_physical_size.take() {
             if self.inner.canvas.width() != width || self.inner.canvas.height() != height {

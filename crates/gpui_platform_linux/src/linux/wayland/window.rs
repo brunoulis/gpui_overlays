@@ -2039,6 +2039,10 @@ impl PlatformWindow for WaylandWindow {
         self.0.callbacks.borrow_mut().button_layout_changed = Some(callback);
     }
 
+    // The compositor paces frames with frame callbacks; committing before the
+    // next one would present twice in an interval.
+    fn request_early_frame(&self) {}
+
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
         let mut state = self.borrow_mut();
         let state = &mut *state;
