@@ -48,7 +48,7 @@ pub(crate) use keyboard::*;
 pub(crate) use platform::*;
 pub(crate) use window::*;
 
-pub use platform::MacPlatform;
+pub use platform::{MacPlatform, MacPlatformMode};
 
 trait BoolExt {
     fn to_objc(self) -> Bool;

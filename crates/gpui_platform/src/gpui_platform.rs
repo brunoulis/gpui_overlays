@@ -22,6 +22,17 @@ pub fn headless() -> gpui::Application {
     gpui::Application::with_platform(current_platform(true))
 }
 
+/// Returns an app for [`gpui::Application::run_embedded`], when another framework such as
+/// Flutter owns `NSApplication`, its delegate and the main run loop.
+///
+/// Create that application before calling this. GPUI then leaves application-wide behavior
+/// to the host: quitting, menus, the Dock menu, opening URLs, reopening, activation, hiding
+/// and the activation policy are skipped with a warning.
+#[cfg(target_os = "macos")]
+pub fn embedded() -> gpui::Application {
+    gpui::Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new_embedded()))
+}
+
 /// Returns a Linux app that may switch among `allowed_modes`.
 ///
 /// It starts windowed in the process's own environment, or headless if that names no allowed

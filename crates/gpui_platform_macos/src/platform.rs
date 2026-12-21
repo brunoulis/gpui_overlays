@@ -36,7 +36,8 @@ use objc2_app_kit::{
     NSWorkspaceScreensDidWakeNotification, NSWorkspaceWillSleepNotification,
 };
 use objc2_foundation::{
-    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSProcessInfo, NSString, NSURL,
+    NSActivityOptions, NSArray, NSBundle, NSError, NSInteger, NSNotificationCenter, NSProcessInfo,
+    NSString, NSURL,
 };
 use parking_lot::Mutex;
 use semver::Version;
@@ -58,6 +59,7 @@ use strum::IntoEnumIterator as _;
 const MAC_PLATFORM_IVAR: &CStr = c"platform";
 static mut APP_CLASS: *const AnyClass = ptr::null();
 static mut APP_DELEGATE_CLASS: *const AnyClass = ptr::null();
+static mut EMBEDDED_OBSERVER_CLASS: *const AnyClass = ptr::null();
 
 #[ctor(unsafe)]
 unsafe fn build_classes() {
@@ -158,6 +160,58 @@ unsafe fn build_classes() {
             decl.register()
         }
     }
+    unsafe {
+        EMBEDDED_OBSERVER_CLASS = {
+            let mut decl = ClassBuilder::new(c"GPUIEmbeddedObserver", class!(NSObject))
+                .expect("failed to register GPUIEmbeddedObserver");
+            decl.add_ivar::<*mut c_void>(MAC_PLATFORM_IVAR);
+            decl.add_method(
+                sel!(onKeyboardLayoutChange:),
+                on_keyboard_layout_change as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(onScreenParametersChange:),
+                on_screen_parameters_change as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(onSystemSleep:),
+                on_system_sleep as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.add_method(
+                sel!(onSystemWake:),
+                on_system_wake as extern "C-unwind" fn(_, Sel, *mut AnyObject),
+            );
+            decl.register()
+        }
+    }
+}
+
+/// How a [`MacPlatform`] relates to `NSApplication` and the main run loop.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MacPlatformMode {
+    /// GPUI creates `NSApplication`, installs its delegate and runs the main run loop.
+    Windowed,
+    /// GPUI runs the main run loop without a Dock icon, menu bar or windows.
+    Headless,
+    /// Another framework owns `NSApplication`, its delegate and the main run loop. GPUI
+    /// observes system notifications itself and leaves application-wide behavior to the host.
+    Embedded,
+}
+
+/// Platform operations that need GPUI to own `NSApplication`, so an embedded platform skips
+/// them with a warning.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum HostOwnedOperation {
+    Quit,
+    InstallMenus,
+    SetDockMenu,
+    OnOpenUrls,
+    OnReopen,
+    Activate,
+    Hide,
+    HideOtherApps,
+    UnhideOtherApps,
+    SetActivationPolicy,
 }
 
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
@@ -227,7 +281,11 @@ pub(crate) struct MacPlatformState {
     foreground_executor: ForegroundExecutor,
     text_system: Arc<dyn PlatformTextSystem>,
     renderer_context: renderer::Context,
-    headless: bool,
+    mode: MacPlatformMode,
+    /// Receives system notifications while embedded, where the host owns the app delegate.
+    embedded_observer: Option<Retained<AnyObject>>,
+    /// Host-owned operations already warned about, so each warns once.
+    warned_host_owned: Vec<HostOwnedOperation>,
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
@@ -273,6 +331,20 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 
 impl MacPlatform {
     pub fn new(headless: bool) -> Self {
+        Self::with_mode(if headless {
+            MacPlatformMode::Headless
+        } else {
+            MacPlatformMode::Windowed
+        })
+    }
+
+    /// A platform for `Application::run_embedded`, when another framework such as Flutter owns
+    /// `NSApplication`, its delegate and the main run loop. Create that application first.
+    pub fn new_embedded() -> Self {
+        Self::with_mode(MacPlatformMode::Embedded)
+    }
+
+    fn with_mode(mode: MacPlatformMode) -> Self {
         let marker = main_thread_marker().expect("Mac platform not created on main thread");
         gpui::set_platform_poison_listener(crate::window::hide_gpui_windows_on_main_queue);
         let foreground_executor = ForegroundExecutor::new(Arc::new(AppleDispatcher::new()));
@@ -282,16 +354,19 @@ impl MacPlatform {
 
         #[cfg(not(feature = "font-kit"))]
         let text_system = {
-            if !headless {
-                log::warn!(
+            match mode {
+                MacPlatformMode::Headless => {}
+                MacPlatformMode::Windowed | MacPlatformMode::Embedded => log::warn!(
                     "gpui_platform_macos was compiled without the `font-kit` feature, so no text will be rendered."
-                );
+                ),
             }
             Arc::new(gpui::NoopTextSystem::new())
         };
 
         let state = Mutex::new(MacPlatformState {
-            headless,
+            mode,
+            embedded_observer: None,
+            warned_host_owned: Vec::new(),
             activation_policy: ActivationPolicy::Regular,
             application_created: false,
             text_system,
@@ -493,9 +568,16 @@ impl MacPlatform {
     // Before the app finishes launching there is no delegate yet;
     // `did_finish_launching` registers the observers then.
     fn ensure_system_power_observers(&self) {
-        if self.0.lock().system_power_observers_registered {
+        let state = self.0.lock();
+        match state.mode {
+            // The host's delegate lacks GPUI's selectors; `run` registers the embedded observer.
+            MacPlatformMode::Embedded => return,
+            MacPlatformMode::Windowed | MacPlatformMode::Headless => {}
+        }
+        if state.system_power_observers_registered {
             return;
         }
+        drop(state);
 
         // The shared application must be created through `APP_CLASS`, or `run`
         // finds a plain `NSApplication` without the `platform` ivar; only the
@@ -509,6 +591,67 @@ impl MacPlatform {
         if let Some(delegate) = delegate {
             register_system_power_observers(delegate.as_ref());
             self.0.lock().system_power_observers_registered = true;
+        }
+    }
+
+    /// Registers the observer that stands in for the app delegate while embedded. Called from
+    /// `run`, once `self` has reached the address it keeps until `Drop` unregisters it.
+    fn register_embedded_observer(&self) {
+        // SAFETY: EMBEDDED_OBSERVER_CLASS is registered at startup, and `new` returns an
+        // initialized instance owned by the caller.
+        let observer: Retained<AnyObject> = unsafe {
+            let observer: *mut AnyObject = msg_send![EMBEDDED_OBSERVER_CLASS, new];
+            Retained::from_raw(observer).expect("failed to create GPUIEmbeddedObserver")
+        };
+        // SAFETY: the class declares the `*mut c_void` platform ivar, and `self` outlives the
+        // registration because `Drop` removes the observer first.
+        unsafe {
+            mac_platform_ivar(&observer)
+                .load_ptr::<*mut c_void>(&observer)
+                .write(self as *const Self as *mut c_void);
+        }
+        register_platform_observers(&observer);
+        register_system_power_observers(&observer);
+        let mut state = self.0.lock();
+        state.system_power_observers_registered = true;
+        state.embedded_observer = Some(observer);
+    }
+
+    /// Returns whether the operation must be skipped because GPUI is embedded, warning the
+    /// first time.
+    fn skip_host_owned(&self, operation: HostOwnedOperation) -> bool {
+        let mut state = self.0.lock();
+        match state.mode {
+            MacPlatformMode::Windowed | MacPlatformMode::Headless => false,
+            MacPlatformMode::Embedded => {
+                if !state.warned_host_owned.contains(&operation) {
+                    state.warned_host_owned.push(operation);
+                    log::warn!(
+                        "{operation:?} is not supported while GPUI is embedded in a host that owns NSApplication"
+                    );
+                }
+                true
+            }
+        }
+    }
+}
+
+impl Drop for MacPlatform {
+    fn drop(&mut self) {
+        let Some(observer) = self.0.get_mut().embedded_observer.take() else {
+            return;
+        };
+        // SAFETY: `observer` was added to both centers by `register_embedded_observer`.
+        // Removing it stops new deliveries; clearing the ivar makes a stray one panic inside
+        // `guarded!` instead of reading the freed platform.
+        unsafe {
+            NSNotificationCenter::defaultCenter().removeObserver(&observer);
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .removeObserver(&observer);
+            mac_platform_ivar(&observer)
+                .load_ptr::<*mut c_void>(&observer)
+                .write(ptr::null_mut());
         }
     }
 }
@@ -531,13 +674,23 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
-        if state.headless {
-            drop(state);
-            on_finish_launching();
-            unsafe { CFRunLoopRun() };
-        } else {
-            state.finish_launching = Some(on_finish_launching);
-            drop(state);
+        match state.mode {
+            MacPlatformMode::Headless => {
+                drop(state);
+                on_finish_launching();
+                unsafe { CFRunLoopRun() };
+            }
+            MacPlatformMode::Windowed => {
+                state.finish_launching = Some(on_finish_launching);
+                drop(state);
+            }
+            // The host already runs NSApplication and the main run loop.
+            MacPlatformMode::Embedded => {
+                drop(state);
+                self.register_embedded_observer();
+                on_finish_launching();
+                return;
+            }
         }
 
         unsafe {
@@ -588,6 +741,9 @@ impl Platform for MacPlatform {
         // this, we make quitting the application asynchronous so that we aren't holding borrows to
         // the app state on the stack when we actually terminate the app.
 
+        if self.skip_host_owned(HostOwnedOperation::Quit) {
+            return;
+        }
         unsafe {
             DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
         }
@@ -652,14 +808,24 @@ impl Platform for MacPlatform {
 
     #[allow(deprecated)]
     fn activate(&self, ignoring_other_apps: bool) {
+        if self.skip_host_owned(HostOwnedOperation::Activate) {
+            return;
+        }
         let app = NSApplication::sharedApplication(self.1);
         app.activateIgnoringOtherApps(ignoring_other_apps);
     }
 
     fn set_activation_policy(&self, policy: ActivationPolicy) {
+        if self.skip_host_owned(HostOwnedOperation::SetActivationPolicy) {
+            return;
+        }
         let mut state = self.0.lock();
         state.activation_policy = policy;
-        let should_apply = state.application_created && !state.headless;
+        let should_apply = state.application_created
+            && match state.mode {
+                MacPlatformMode::Windowed => true,
+                MacPlatformMode::Headless | MacPlatformMode::Embedded => false,
+            };
         drop(state);
         if should_apply {
             unsafe {
@@ -675,10 +841,18 @@ impl Platform for MacPlatform {
 
     fn request_windowing(&self, request: WindowingRequest) -> Task<Result<()>> {
         let state = self.0.lock();
-        if state.headless {
-            return Task::ready(Err(anyhow!(
-                "a platform created headless has no application to switch windowing modes"
-            )));
+        match state.mode {
+            MacPlatformMode::Windowed => {}
+            MacPlatformMode::Headless => {
+                return Task::ready(Err(anyhow!(
+                    "a platform created headless has no application to switch windowing modes"
+                )));
+            }
+            MacPlatformMode::Embedded => {
+                return Task::ready(Err(anyhow!(
+                    "an embedded platform leaves the windowing mode to the host application"
+                )));
+            }
         }
         let policy = activation_policy_for(&request);
         if state.activation_policy == policy {
@@ -694,19 +868,33 @@ impl Platform for MacPlatform {
 
     fn graphical_environment(&self) -> Option<GraphicalEnvironment> {
         let state = self.0.lock();
-        (!state.headless && state.activation_policy == ActivationPolicy::Regular)
-            .then(GraphicalEnvironment::detect)
+        match state.mode {
+            MacPlatformMode::Windowed => (state.activation_policy == ActivationPolicy::Regular)
+                .then(GraphicalEnvironment::detect),
+            MacPlatformMode::Headless => None,
+            // The host shows windows, and GPUI opens its own among them.
+            MacPlatformMode::Embedded => Some(GraphicalEnvironment::detect()),
+        }
     }
 
     fn hide(&self) {
+        if self.skip_host_owned(HostOwnedOperation::Hide) {
+            return;
+        }
         NSApplication::sharedApplication(self.1).hide(None);
     }
 
     fn hide_other_apps(&self) {
+        if self.skip_host_owned(HostOwnedOperation::HideOtherApps) {
+            return;
+        }
         NSApplication::sharedApplication(self.1).hideOtherApplications(None);
     }
 
     fn unhide_other_apps(&self) {
+        if self.skip_host_owned(HostOwnedOperation::UnhideOtherApps) {
+            return;
+        }
         NSApplication::sharedApplication(self.1).unhideAllApplications(None);
     }
 
@@ -854,6 +1042,9 @@ impl Platform for MacPlatform {
     }
 
     fn on_open_urls(&self, callback: Box<dyn FnMut(Vec<String>)>) {
+        if self.skip_host_owned(HostOwnedOperation::OnOpenUrls) {
+            return;
+        }
         self.0.lock().open_urls = Some(callback);
     }
 
@@ -1035,6 +1226,9 @@ impl Platform for MacPlatform {
     }
 
     fn on_reopen(&self, callback: Box<dyn FnMut()>) {
+        if self.skip_host_owned(HostOwnedOperation::OnReopen) {
+            return;
+        }
         self.0.lock().reopen = Some(callback);
     }
 
@@ -1169,6 +1363,9 @@ impl Platform for MacPlatform {
     }
 
     fn install_menus(&self, menus: &[Menu], keymap: &Keymap) {
+        if self.skip_host_owned(HostOwnedOperation::InstallMenus) {
+            return;
+        }
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
@@ -1182,6 +1379,9 @@ impl Platform for MacPlatform {
     }
 
     fn set_dock_menu(&self, menu: Vec<MenuItem>, keymap: &Keymap) {
+        if self.skip_host_owned(HostOwnedOperation::SetDockMenu) {
+            return;
+        }
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             let mut state = self.0.lock();
@@ -1363,33 +1563,7 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
             let policy = get_mac_platform(this).0.lock().activation_policy;
             let _: Bool = msg_send![app, setActivationPolicy: native_activation_policy(policy)];
 
-            let notification_center: *mut AnyObject =
-                msg_send![class!(NSNotificationCenter), defaultCenter];
-            let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
-            let _: () = msg_send![notification_center, addObserver: this,
-                selector: sel!(onKeyboardLayoutChange:),
-                name: name,
-                object: ptr::null_mut::<AnyObject>()
-            ];
-
-            // Posted when a display is connected, disconnected, rearranged, or
-            // changes mode, which includes its refresh rate.
-            let _: () = msg_send![notification_center, addObserver: this,
-                selector: sel!(onScreenParametersChange:),
-                name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
-                object: ptr::null_mut::<AnyObject>()
-            ];
-            // Posted when sleeping displays wake without a full system wake or
-            // display-parameter change. `this` is the app delegate, which declares
-            // `onScreenParametersChange:` and lives for the process lifetime.
-            NSWorkspace::sharedWorkspace()
-                .notificationCenter()
-                .addObserver_selector_name_object(
-                    this,
-                    sel!(onScreenParametersChange:),
-                    Some(NSWorkspaceScreensDidWakeNotification),
-                    None,
-                );
+            register_platform_observers(this);
             let platform = get_mac_platform(this);
             let callback = {
                 let mut state = platform.0.lock();
@@ -1408,8 +1582,44 @@ extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyO
     })
 }
 
-/// `observer` must be the app delegate, whose class declares `onSystemSleep:`
-/// and `onSystemWake:` (see `build_classes`).
+/// Observes keyboard layout and screen changes. `observer` must be the app delegate or the
+/// embedded observer, whose classes declare `onKeyboardLayoutChange:` and
+/// `onScreenParametersChange:` (see `build_classes`) and stay registered while the platform lives.
+fn register_platform_observers(observer: &AnyObject) {
+    // SAFETY: both selectors are declared on the observer's class with the
+    // notification-handler signature these observers are invoked with.
+    unsafe {
+        let notification_center: *mut AnyObject =
+            msg_send![class!(NSNotificationCenter), defaultCenter];
+        let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
+        let _: () = msg_send![notification_center, addObserver: observer,
+            selector: sel!(onKeyboardLayoutChange:),
+            name: name,
+            object: ptr::null_mut::<AnyObject>()
+        ];
+
+        // Posted when a display is connected, disconnected, rearranged, or
+        // changes mode, which includes its refresh rate.
+        let _: () = msg_send![notification_center, addObserver: observer,
+            selector: sel!(onScreenParametersChange:),
+            name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
+            object: ptr::null_mut::<AnyObject>()
+        ];
+        // Posted when sleeping displays wake without a full system wake or
+        // display-parameter change.
+        NSWorkspace::sharedWorkspace()
+            .notificationCenter()
+            .addObserver_selector_name_object(
+                observer,
+                sel!(onScreenParametersChange:),
+                Some(NSWorkspaceScreensDidWakeNotification),
+                None,
+            );
+    }
+}
+
+/// `observer` must be the app delegate or the embedded observer, whose classes declare
+/// `onSystemSleep:` and `onSystemWake:` (see `build_classes`).
 fn register_system_power_observers(observer: &AnyObject) {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
     // SAFETY: both selectors are declared on the delegate class with the
@@ -1511,7 +1721,7 @@ extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *m
 // observers return, so the block runs before it suspends.
 extern "C-unwind" fn on_system_sleep(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     guarded!((), {
-        // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+        // SAFETY: this is the app delegate or the embedded observer, both carrying MAC_PLATFORM_IVAR.
         let platform = unsafe { get_mac_platform(this) };
         let platform_ptr = platform as *const MacPlatform as *mut c_void;
         // SAFETY: platform lives for the process lifetime while callbacks are registered.
@@ -1536,7 +1746,7 @@ extern "C-unwind" fn on_system_sleep(this: &AnyObject, _: Sel, _: *mut AnyObject
 
 extern "C-unwind" fn on_system_wake(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     guarded!((), {
-        // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+        // SAFETY: this is the app delegate or the embedded observer, both carrying MAC_PLATFORM_IVAR.
         let platform = unsafe { get_mac_platform(this) };
         let platform_ptr = platform as *const MacPlatform as *mut c_void;
         // SAFETY: platform lives for the process lifetime while callbacks are registered.
