@@ -215,10 +215,19 @@ extern "C" fn trampoline(context: *mut c_void) {
     let runnable =
         unsafe { Runnable::<RunnableMeta>::from_raw(NonNull::new_unchecked(context as *mut ())) };
 
+    // A poisoned process drops the runnable, which cancels its task.
+    if gpui::platform_poisoned() {
+        return;
+    }
     let location = runnable.metadata().location;
     let spawned = runnable.metadata().spawned;
     gpui::profiler::update_running_task(spawned, location);
-    runnable.run();
+    gpui::platform_panic_boundary(
+        || (),
+        || {
+            runnable.run();
+        },
+    );
     gpui::profiler::save_task_timing();
 }
 

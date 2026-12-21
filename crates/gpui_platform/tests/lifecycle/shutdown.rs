@@ -12,12 +12,14 @@ use crate::desktop;
 
 const CHILD: &str = "GPUI_LIFECYCLE_SCENARIO";
 const COMPLETED: &str = "GPUI shutdown completed";
+const PANIC_EXIT_CODE: i32 = 42;
 
 #[derive(Clone, Copy)]
 enum Scenario {
     QuitWithOpenWindows,
     LastWindowClosed,
     ExplicitQuit,
+    PanicInRender,
 }
 
 impl Scenario {
@@ -26,6 +28,7 @@ impl Scenario {
             Self::QuitWithOpenWindows => "quit_releases_open_windows_and_awaits_observers",
             Self::LastWindowClosed => "closing_only_the_last_window_quits",
             Self::ExplicitQuit => "explicit_quit_allows_reopening_after_last_close",
+            Self::PanicInRender => "panic_in_render_reaches_the_platform_panic_hook",
         }
     }
 }
@@ -35,6 +38,7 @@ pub(crate) fn run() {
         Scenario::QuitWithOpenWindows,
         Scenario::LastWindowClosed,
         Scenario::ExplicitQuit,
+        Scenario::PanicInRender,
     ];
     if let Some(name) = env::var_os(CHILD) {
         let scenario = scenarios
@@ -43,7 +47,9 @@ pub(crate) fn run() {
             .expect("unknown scenario");
         let mode = match scenario {
             Scenario::LastWindowClosed => QuitMode::LastWindowClosed,
-            Scenario::QuitWithOpenWindows | Scenario::ExplicitQuit => QuitMode::Explicit,
+            Scenario::QuitWithOpenWindows | Scenario::ExplicitQuit | Scenario::PanicInRender => {
+                QuitMode::Explicit
+            }
         };
         desktop::application(mode).run(move |cx| {
             desktop::check_compositor(cx);
@@ -84,6 +90,20 @@ async fn run_child(scenario: Scenario) -> Result<(), Failed> {
     // Require evidence from inside the shutdown future as well as a clean exit.
     let stdout = String::from_utf8_lossy(&output.stdout);
     let completions = stdout.lines().filter(|line| *line == COMPLETED).count();
+    if matches!(scenario, Scenario::PanicInRender) {
+        // The hook exits with 42; an abort (SIGABRT, 0xC0000409) means the panic escaped.
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        if output.status.code() != Some(PANIC_EXIT_CODE)
+            || !stderr.contains("HOOK:lifecycle render panic")
+        {
+            return Err(format!(
+                "child exited with {}; expected exit {PANIC_EXIT_CODE} from the panic hook\n{stderr}",
+                output.status
+            )
+            .into());
+        }
+        return Ok(());
+    }
     if !output.status.success() || completions != 1 {
         return Err(format!(
             "child exited with {}; expected one shutdown completion, got {completions}\n{stdout}\n{}",
@@ -103,6 +123,20 @@ impl Render for LifecycleView {
     }
 }
 
+struct PanickingView {
+    frames: usize,
+}
+
+impl Render for PanickingView {
+    fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        self.frames += 1;
+        assert!(self.frames < 2, "lifecycle render panic");
+        // Keep frames coming so a second one is rendered.
+        window.request_animation_frame();
+        div().size_full().bg(rgb(0x505050))
+    }
+}
+
 async fn open(cx: &mut AsyncApp, options: WindowOptions) -> WindowHandle<LifecycleView> {
     cx.open_window(options, |_, cx| cx.new(|_| LifecycleView))
         .await
@@ -110,6 +144,24 @@ async fn open(cx: &mut AsyncApp, options: WindowOptions) -> WindowHandle<Lifecyc
 }
 
 async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
+    if matches!(scenario, Scenario::PanicInRender) {
+        gpui::set_platform_panic_hook(|panic| {
+            eprintln!("HOOK:{}", panic.message);
+            std::process::exit(PANIC_EXIT_CODE);
+        });
+        // A popup is visible on AppKit, where an occluded window may never get a frame.
+        let options = WindowOptions {
+            show: true,
+            kind: WindowKind::PopUp,
+            ..desktop::window_options()
+        };
+        let _window = cx
+            .open_window(options, |_, cx| cx.new(|_| PanickingView { frames: 0 }))
+            .await
+            .unwrap();
+        std::future::pending::<()>().await;
+        return;
+    }
     let hidden = || WindowOptions {
         show: false,
         ..desktop::window_options()
@@ -143,6 +195,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
             (second, 0)
         }
         Scenario::QuitWithOpenWindows => (open(cx, hidden()).await, 2),
+        Scenario::PanicInRender => unreachable!("handled before the shared setup"),
     };
     if !matches!(scenario, Scenario::QuitWithOpenWindows) {
         // Callbacks run before presentation. Keep the surviving or reopened
@@ -197,6 +250,7 @@ async fn exercise(scenario: Scenario, cx: &mut AsyncApp) {
                 window.on_next_frame(|_, _| {});
                 cx.quit();
             }
+            Scenario::PanicInRender => unreachable!("handled before the shared setup"),
         })
         .unwrap();
 }

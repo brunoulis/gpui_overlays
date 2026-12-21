@@ -2265,17 +2265,23 @@ unsafe extern "system" fn window_procedure(
         if msg == WM_NCDESTROY {
             inner.dialog_owner.close();
         }
-        let result = match inner.handle_msg(hwnd, msg, wparam, lparam) {
-            Some(result) => LRESULT(result),
-            // SAFETY: Forward the original, unhandled message while the window is live.
-            None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
-        };
-        // WM_SHOWWINDOW can precede the visibility change. Let DefWindowProc
-        // deliver nested size messages and restore the frame callback first.
-        if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
-            inner.wake_vsync_if_shown();
-        }
-        result
+        gpui::platform_panic_boundary(
+            // SAFETY: Forward the original message while the window is live.
+            || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            || {
+                let result = match inner.handle_msg(hwnd, msg, wparam, lparam) {
+                    Some(result) => LRESULT(result),
+                    // SAFETY: Forward the original, unhandled message while the window is live.
+                    None => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+                };
+                // WM_SHOWWINDOW can precede the visibility change. Let DefWindowProc
+                // deliver nested size messages and restore the frame callback first.
+                if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
+                    inner.wake_vsync_if_shown();
+                }
+                result
+            },
+        )
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };

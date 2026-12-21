@@ -592,10 +592,12 @@ impl Platform for MacPlatform {
         }
 
         extern "C" fn quit(_: *mut c_void) {
-            unsafe {
-                let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
-                let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
-            }
+            guarded!((), {
+                unsafe {
+                    let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
+                    let _: () = msg_send![app, terminate: ptr::null_mut::<AnyObject>()];
+                }
+            })
         }
     }
 
@@ -1333,70 +1335,76 @@ fn mac_platform_ivar(object: &AnyObject) -> &Ivar {
 }
 
 extern "C-unwind" fn will_finish_launching(_this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    unsafe {
-        let user_defaults: *mut AnyObject = msg_send![class!(NSUserDefaults), standardUserDefaults];
+    guarded!((), {
+        unsafe {
+            let user_defaults: *mut AnyObject =
+                msg_send![class!(NSUserDefaults), standardUserDefaults];
 
-        // The autofill heuristic controller causes slowdown and high CPU usage.
-        // We don't know exactly why. This disables the full heuristic controller.
-        //
-        // Adapted from: https://github.com/ghostty-org/ghostty/pull/8625
-        let name = ns_string("NSAutoFillHeuristicControllerEnabled");
-        let existing_value: *mut AnyObject = msg_send![user_defaults, objectForKey: name];
-        if existing_value.is_null() {
-            let false_value: *mut AnyObject = msg_send![class!(NSNumber), numberWithBool: Bool::NO];
-            let _: () = msg_send![user_defaults, setObject: false_value, forKey: name];
+            // The autofill heuristic controller causes slowdown and high CPU usage.
+            // We don't know exactly why. This disables the full heuristic controller.
+            //
+            // Adapted from: https://github.com/ghostty-org/ghostty/pull/8625
+            let name = ns_string("NSAutoFillHeuristicControllerEnabled");
+            let existing_value: *mut AnyObject = msg_send![user_defaults, objectForKey: name];
+            if existing_value.is_null() {
+                let false_value: *mut AnyObject =
+                    msg_send![class!(NSNumber), numberWithBool: Bool::NO];
+                let _: () = msg_send![user_defaults, setObject: false_value, forKey: name];
+            }
         }
-    }
+    })
 }
 
 extern "C-unwind" fn did_finish_launching(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    unsafe {
-        let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
-        let policy = get_mac_platform(this).0.lock().activation_policy;
-        let _: Bool = msg_send![app, setActivationPolicy: native_activation_policy(policy)];
+    guarded!((), {
+        unsafe {
+            let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
+            let policy = get_mac_platform(this).0.lock().activation_policy;
+            let _: Bool = msg_send![app, setActivationPolicy: native_activation_policy(policy)];
 
-        let notification_center: *mut AnyObject =
-            msg_send![class!(NSNotificationCenter), defaultCenter];
-        let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
-        let _: () = msg_send![notification_center, addObserver: this,
-            selector: sel!(onKeyboardLayoutChange:),
-            name: name,
-            object: ptr::null_mut::<AnyObject>()
-        ];
+            let notification_center: *mut AnyObject =
+                msg_send![class!(NSNotificationCenter), defaultCenter];
+            let name = ns_string("NSTextInputContextKeyboardSelectionDidChangeNotification");
+            let _: () = msg_send![notification_center, addObserver: this,
+                selector: sel!(onKeyboardLayoutChange:),
+                name: name,
+                object: ptr::null_mut::<AnyObject>()
+            ];
 
-        // Posted when a display is connected, disconnected, rearranged, or
-        // changes mode, which includes its refresh rate.
-        let _: () = msg_send![notification_center, addObserver: this,
-            selector: sel!(onScreenParametersChange:),
-            name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
-            object: ptr::null_mut::<AnyObject>()
-        ];
-        // Posted when sleeping displays wake without a full system wake or
-        // display-parameter change. `this` is the app delegate, which declares
-        // `onScreenParametersChange:` and lives for the process lifetime.
-        NSWorkspace::sharedWorkspace()
-            .notificationCenter()
-            .addObserver_selector_name_object(
-                this,
-                sel!(onScreenParametersChange:),
-                Some(NSWorkspaceScreensDidWakeNotification),
-                None,
-            );
-        let platform = get_mac_platform(this);
-        let callback = {
-            let mut state = platform.0.lock();
-            if (state.on_system_sleep.is_some() || state.on_system_wake.is_some())
-                && !state.system_power_observers_registered
-            {
-                register_system_power_observers(this);
-                state.system_power_observers_registered = true;
+            // Posted when a display is connected, disconnected, rearranged, or
+            // changes mode, which includes its refresh rate.
+            let _: () = msg_send![notification_center, addObserver: this,
+                selector: sel!(onScreenParametersChange:),
+                name: ns_string("NSApplicationDidChangeScreenParametersNotification"),
+                object: ptr::null_mut::<AnyObject>()
+            ];
+            // Posted when sleeping displays wake without a full system wake or
+            // display-parameter change. `this` is the app delegate, which declares
+            // `onScreenParametersChange:` and lives for the process lifetime.
+            NSWorkspace::sharedWorkspace()
+                .notificationCenter()
+                .addObserver_selector_name_object(
+                    this,
+                    sel!(onScreenParametersChange:),
+                    Some(NSWorkspaceScreensDidWakeNotification),
+                    None,
+                );
+            let platform = get_mac_platform(this);
+            let callback = {
+                let mut state = platform.0.lock();
+                if (state.on_system_sleep.is_some() || state.on_system_wake.is_some())
+                    && !state.system_power_observers_registered
+                {
+                    register_system_power_observers(this);
+                    state.system_power_observers_registered = true;
+                }
+                state.finish_launching.take()
+            };
+            if let Some(callback) = callback {
+                callback();
             }
-            state.finish_launching.take()
-        };
-        if let Some(callback) = callback {
-            callback();
         }
-    }
+    })
 }
 
 /// `observer` must be the app delegate, whose class declares `onSystemSleep:`
@@ -1427,186 +1435,210 @@ extern "C-unwind" fn should_handle_reopen(
     _: *mut AnyObject,
     has_open_windows: Bool,
 ) -> Bool {
-    if !has_open_windows.as_bool() {
-        let platform = unsafe { get_mac_platform(this) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.reopen.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().reopen.get_or_insert(callback);
+    guarded!(Bool::NO, {
+        if !has_open_windows.as_bool() {
+            let platform = unsafe { get_mac_platform(this) };
+            let mut lock = platform.0.lock();
+            if let Some(mut callback) = lock.reopen.take() {
+                drop(lock);
+                callback();
+                platform.0.lock().reopen.get_or_insert(callback);
+            }
         }
-    }
-    Bool::YES
+        Bool::YES
+    })
 }
 
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.quit.take() {
-        drop(lock);
-        callback();
-        platform.0.lock().quit.get_or_insert(callback);
-    }
+    guarded!((), {
+        let platform = unsafe { get_mac_platform(this) };
+        let mut lock = platform.0.lock();
+        if let Some(mut callback) = lock.quit.take() {
+            drop(lock);
+            callback();
+            platform.0.lock().quit.get_or_insert(callback);
+        }
+    })
 }
 
 extern "C-unwind" fn on_keyboard_layout_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
-        drop(lock);
-        callback();
-        platform
-            .0
-            .lock()
-            .on_keyboard_layout_change
-            .get_or_insert(callback);
-    }
-}
-
-extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    // Defer to the next run loop iteration to avoid re-entrant borrows of the App RefCell,
-    // as NSNotificationCenter delivers this notification synchronously and it may fire while
-    // the App is already borrowed (same pattern as quit() above).
-    let platform = unsafe { get_mac_platform(this) };
-    let platform_ptr = platform as *const MacPlatform as *mut c_void;
-    unsafe {
-        DispatchQueue::main().exec_async_f(platform_ptr, on_screen_parameters_change);
-    }
-
-    extern "C" fn on_screen_parameters_change(context: *mut c_void) {
-        let platform = unsafe { &*(context as *const MacPlatform) };
-        let callback = platform.0.lock().on_displays_changed.take();
-        if let Some(mut callback) = callback {
+    guarded!((), {
+        let platform = unsafe { get_mac_platform(this) };
+        let mut lock = platform.0.lock();
+        if let Some(mut callback) = lock.on_keyboard_layout_change.take() {
+            drop(lock);
             callback();
             platform
                 .0
                 .lock()
-                .on_displays_changed
+                .on_keyboard_layout_change
                 .get_or_insert(callback);
         }
-    }
+    })
+}
+
+extern "C-unwind" fn on_screen_parameters_change(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    guarded!((), {
+        // Defer to the next run loop iteration to avoid re-entrant borrows of the App RefCell,
+        // as NSNotificationCenter delivers this notification synchronously and it may fire while
+        // the App is already borrowed (same pattern as quit() above).
+        let platform = unsafe { get_mac_platform(this) };
+        let platform_ptr = platform as *const MacPlatform as *mut c_void;
+        unsafe {
+            DispatchQueue::main().exec_async_f(platform_ptr, on_screen_parameters_change);
+        }
+
+        extern "C" fn on_screen_parameters_change(context: *mut c_void) {
+            guarded!((), {
+                let platform = unsafe { &*(context as *const MacPlatform) };
+                let callback = platform.0.lock().on_displays_changed.take();
+                if let Some(mut callback) = callback {
+                    callback();
+                    platform
+                        .0
+                        .lock()
+                        .on_displays_changed
+                        .get_or_insert(callback);
+                }
+            })
+        }
+    })
 }
 
 // Deferred to the main queue like the wake and thermal notifications. The
 // machine keeps running the main run loop for well over a frame after the
 // observers return, so the block runs before it suspends.
 extern "C-unwind" fn on_system_sleep(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
-    let platform = unsafe { get_mac_platform(this) };
-    let platform_ptr = platform as *const MacPlatform as *mut c_void;
-    // SAFETY: platform lives for the process lifetime while callbacks are registered.
-    unsafe {
-        DispatchQueue::main().exec_async_f(platform_ptr, on_system_sleep);
-    }
-
-    extern "C" fn on_system_sleep(context: *mut c_void) {
-        // SAFETY: context is the MacPlatform pointer queued above.
-        let platform = unsafe { &*(context as *const MacPlatform) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.on_system_sleep.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().on_system_sleep.get_or_insert(callback);
+    guarded!((), {
+        // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+        let platform = unsafe { get_mac_platform(this) };
+        let platform_ptr = platform as *const MacPlatform as *mut c_void;
+        // SAFETY: platform lives for the process lifetime while callbacks are registered.
+        unsafe {
+            DispatchQueue::main().exec_async_f(platform_ptr, on_system_sleep);
         }
-    }
+
+        extern "C" fn on_system_sleep(context: *mut c_void) {
+            guarded!((), {
+                // SAFETY: context is the MacPlatform pointer queued above.
+                let platform = unsafe { &*(context as *const MacPlatform) };
+                let mut lock = platform.0.lock();
+                if let Some(mut callback) = lock.on_system_sleep.take() {
+                    drop(lock);
+                    callback();
+                    platform.0.lock().on_system_sleep.get_or_insert(callback);
+                }
+            })
+        }
+    })
 }
 
 extern "C-unwind" fn on_system_wake(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
-    let platform = unsafe { get_mac_platform(this) };
-    let platform_ptr = platform as *const MacPlatform as *mut c_void;
-    // SAFETY: platform lives for the process lifetime while callbacks are registered.
-    unsafe {
-        DispatchQueue::main().exec_async_f(platform_ptr, on_system_wake);
-    }
-
-    extern "C" fn on_system_wake(context: *mut c_void) {
-        // SAFETY: context is the MacPlatform pointer queued above.
-        let platform = unsafe { &*(context as *const MacPlatform) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.on_system_wake.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().on_system_wake.get_or_insert(callback);
+    guarded!((), {
+        // SAFETY: this is the registered app delegate carrying MAC_PLATFORM_IVAR.
+        let platform = unsafe { get_mac_platform(this) };
+        let platform_ptr = platform as *const MacPlatform as *mut c_void;
+        // SAFETY: platform lives for the process lifetime while callbacks are registered.
+        unsafe {
+            DispatchQueue::main().exec_async_f(platform_ptr, on_system_wake);
         }
-    }
+
+        extern "C" fn on_system_wake(context: *mut c_void) {
+            guarded!((), {
+                // SAFETY: context is the MacPlatform pointer queued above.
+                let platform = unsafe { &*(context as *const MacPlatform) };
+                let mut lock = platform.0.lock();
+                if let Some(mut callback) = lock.on_system_wake.take() {
+                    drop(lock);
+                    callback();
+                    platform.0.lock().on_system_wake.get_or_insert(callback);
+                }
+            })
+        }
+    })
 }
 
 extern "C-unwind" fn open_urls(this: &AnyObject, _: Sel, _: *mut AnyObject, urls: *mut AnyObject) {
-    let urls = unsafe {
-        urls.cast::<NSArray<NSURL>>()
-            .as_ref()
-            .into_iter()
-            .flat_map(|urls| urls.iter())
-            .filter_map(|url| Some(url.absoluteString()?.to_string()))
-            .collect::<Vec<_>>()
-    };
-    let platform = unsafe { get_mac_platform(this) };
-    let mut lock = platform.0.lock();
-    if let Some(mut callback) = lock.open_urls.take() {
-        drop(lock);
-        callback(urls);
-        platform.0.lock().open_urls.get_or_insert(callback);
-    }
+    guarded!((), {
+        let urls = unsafe {
+            urls.cast::<NSArray<NSURL>>()
+                .as_ref()
+                .into_iter()
+                .flat_map(|urls| urls.iter())
+                .filter_map(|url| Some(url.absoluteString()?.to_string()))
+                .collect::<Vec<_>>()
+        };
+        let platform = unsafe { get_mac_platform(this) };
+        let mut lock = platform.0.lock();
+        if let Some(mut callback) = lock.open_urls.take() {
+            drop(lock);
+            callback(urls);
+            platform.0.lock().open_urls.get_or_insert(callback);
+        }
+    })
 }
 
 extern "C-unwind" fn handle_menu_item(this: &AnyObject, _: Sel, item: *mut AnyObject) {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.menu_command.take() {
-            let tag: NSInteger = if item.is_null() {
-                0
-            } else {
-                msg_send![item, tag]
-            };
-            // Menu items GPUI didn't create, such as ones an application adds to
-            // the menu bar through AppKit, can reach this method with a tag that
-            // has no action. Release the lock on that path too, before taking it
-            // again below.
-            let action = lock
-                .menu_actions
-                .get(tag)
-                .map(|(action, _)| action.boxed_clone());
-            drop(lock);
-            if let Some(action) = action {
-                callback(&*action);
+    guarded!((), {
+        unsafe {
+            let platform = get_mac_platform(this);
+            let mut lock = platform.0.lock();
+            if let Some(mut callback) = lock.menu_command.take() {
+                let tag: NSInteger = if item.is_null() {
+                    0
+                } else {
+                    msg_send![item, tag]
+                };
+                // Menu items GPUI didn't create, such as ones an application adds to
+                // the menu bar through AppKit, can reach this method with a tag that
+                // has no action. Release the lock on that path too, before taking it
+                // again below.
+                let action = lock
+                    .menu_actions
+                    .get(tag)
+                    .map(|(action, _)| action.boxed_clone());
+                drop(lock);
+                if let Some(action) = action {
+                    callback(&*action);
+                }
+                platform.0.lock().menu_command.get_or_insert(callback);
             }
-            platform.0.lock().menu_command.get_or_insert(callback);
         }
-    }
+    })
 }
 
 extern "C-unwind" fn validate_menu_item(this: &AnyObject, _: Sel, item: *mut NSMenuItem) -> Bool {
-    // SAFETY: AppKit validates a live menu item on our registered delegate.
-    let Some(item) = (unsafe { item.as_ref() }) else {
-        return Bool::NO;
-    };
-    // SAFETY: The delegate owns the platform ivar for its lifetime.
-    let platform = unsafe { get_mac_platform(this) };
-    let tag = item.tag();
-    let (mut validate, action, disabled) = {
-        let mut lock = platform.0.lock();
-        let Some((action, disabled)) = lock.menu_actions.get(tag) else {
+    guarded!(Bool::NO, {
+        // SAFETY: AppKit validates a live menu item on our registered delegate.
+        let Some(item) = (unsafe { item.as_ref() }) else {
             return Bool::NO;
         };
-        let (action, disabled) = (action.boxed_clone(), *disabled);
-        let Some(validate) = lock.validate_menu_command.take() else {
+        // SAFETY: The delegate owns the platform ivar for its lifetime.
+        let platform = unsafe { get_mac_platform(this) };
+        let tag = item.tag();
+        let (mut validate, action, disabled) = {
+            let mut lock = platform.0.lock();
+            let Some((action, disabled)) = lock.menu_actions.get(tag) else {
+                return Bool::NO;
+            };
+            let (action, disabled) = (action.boxed_clone(), *disabled);
+            let Some(validate) = lock.validate_menu_command.take() else {
+                return Bool::NO;
+            };
+            (validate, action, disabled)
+        };
+        let state = validate(action.as_ref());
+        platform
+            .0
+            .lock()
+            .validate_menu_command
+            .get_or_insert(validate);
+        let Some(state) = state else {
             return Bool::NO;
         };
-        (validate, action, disabled)
-    };
-    let state = validate(action.as_ref());
-    platform
-        .0
-        .lock()
-        .validate_menu_command
-        .get_or_insert(validate);
-    let Some(state) = state else {
-        return Bool::NO;
-    };
-    set_menu_shortcut(item, state.binding.as_ref());
-    (!disabled && state.enabled).to_objc()
+        set_menu_shortcut(item, state.binding.as_ref());
+        (!disabled && state.enabled).to_objc()
+    })
 }
 
 fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
@@ -1628,15 +1660,17 @@ fn set_menu_shortcut(item: &NSMenuItem, binding: Option<&KeyBinding>) {
 }
 
 extern "C-unwind" fn menu_will_open(this: &AnyObject, _: Sel, _: *mut AnyObject) {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.will_open_menu.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().will_open_menu.get_or_insert(callback);
+    guarded!((), {
+        unsafe {
+            let platform = get_mac_platform(this);
+            let mut lock = platform.0.lock();
+            if let Some(mut callback) = lock.will_open_menu.take() {
+                drop(lock);
+                callback();
+                platform.0.lock().will_open_menu.get_or_insert(callback);
+            }
         }
-    }
+    })
 }
 
 extern "C-unwind" fn handle_dock_menu(
@@ -1644,13 +1678,15 @@ extern "C-unwind" fn handle_dock_menu(
     _: Sel,
     _: *mut AnyObject,
 ) -> *mut AnyObject {
-    unsafe {
-        let platform = get_mac_platform(this);
-        let state = platform.0.lock();
-        state.dock_menu.as_ref().map_or(ptr::null_mut(), |menu| {
-            Retained::as_ptr(menu).cast_mut().cast::<AnyObject>()
-        })
-    }
+    guarded!(std::ptr::null_mut(), {
+        unsafe {
+            let platform = get_mac_platform(this);
+            let state = platform.0.lock();
+            state.dock_menu.as_ref().map_or(ptr::null_mut(), |menu| {
+                Retained::as_ptr(menu).cast_mut().cast::<AnyObject>()
+            })
+        }
+    })
 }
 
 unsafe fn ns_url_to_path(url: *mut AnyObject) -> Result<PathBuf> {

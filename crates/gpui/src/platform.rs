@@ -2,6 +2,7 @@ mod app_menu;
 mod deprecated;
 mod keyboard;
 mod keystroke;
+mod panic_boundary;
 mod platform_info;
 
 cfg_select! {
@@ -107,6 +108,7 @@ use uuid::Uuid;
 pub use app_menu::*;
 pub use keyboard::*;
 pub use keystroke::*;
+pub use panic_boundary::*;
 
 /// Whether the platform is presenting a window's frames.
 ///

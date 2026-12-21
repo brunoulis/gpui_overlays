@@ -1318,7 +1318,8 @@ impl WindowsPlatformInner {
             return false;
         }
         self.dispatch_message(&msg);
-        true
+        // A poisoned instance must not keep pumping messages: leave `run`.
+        !gpui::platform_poisoned()
     }
 
     fn dispatch_message(&self, msg: &MSG) {
@@ -1783,15 +1784,11 @@ unsafe extern "system" fn window_procedure(
     }
     let inner = unsafe { &*ptr };
     let result = if let Some(inner) = inner.upgrade() {
-        if cfg!(debug_assertions) {
-            let inner = std::panic::AssertUnwindSafe(inner);
-            match std::panic::catch_unwind(|| { inner }.handle_msg(hwnd, msg, wparam, lparam)) {
-                Ok(result) => result,
-                Err(_) => std::process::abort(),
-            }
-        } else {
-            inner.handle_msg(hwnd, msg, wparam, lparam)
-        }
+        gpui::platform_panic_boundary(
+            // SAFETY: Forward the original message while the window is live.
+            || unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+            || inner.handle_msg(hwnd, msg, wparam, lparam),
+        )
     } else {
         unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
     };

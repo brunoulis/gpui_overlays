@@ -4,6 +4,8 @@
 //! macOS screens have a y axis that goes up from the bottom of the screen and
 //! an origin at the bottom left of the main display.
 
+#[macro_use]
+mod panic_guard;
 mod display;
 mod display_link;
 mod drawable_request;

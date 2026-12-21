@@ -167,16 +167,20 @@ pub(super) fn window_will_close(view: &AnyObject) {
 }
 
 extern "C" fn accepts(view: &AnyObject, _: Sel, _: &AnyObject) -> Bool {
-    Bool::new(!item(view).is_null())
+    guarded!(Bool::NO, { Bool::new(!item(view).is_null()) })
 }
 
 extern "C" fn begin(view: &AnyObject, _: Sel, panel: &AnyObject) {
-    set_data_source_and_delegate(panel, Some(view));
+    guarded!((), {
+        set_data_source_and_delegate(panel, Some(view));
+    })
 }
 
 extern "C" fn end(view: &AnyObject, _: Sel, panel: &AnyObject) {
-    set_data_source_and_delegate(panel, None);
-    set_item(view, None);
+    guarded!((), {
+        set_data_source_and_delegate(panel, None);
+        set_item(view, None);
+    })
 }
 
 fn set_data_source_and_delegate(panel: &AnyObject, view: Option<&AnyObject>) {
@@ -187,23 +191,25 @@ fn set_data_source_and_delegate(panel: &AnyObject, view: Option<&AnyObject>) {
 }
 
 extern "C" fn handle_event(view: &AnyObject, _: Sel, panel: &AnyObject, event: &NSEvent) -> Bool {
-    if event.r#type() != NSEventType::KeyDown {
-        return Bool::NO;
-    }
-    let is_key: bool = unsafe { msg_send![panel, isKeyWindow] };
-    if !is_key || !controls_panel(view, panel) {
-        return Bool::NO;
-    }
-    // close re-enters AppKit, so don't hold the borrow across it.
-    let dismiss_keystrokes = DISMISS_KEYSTROKES.with_borrow(Vec::clone);
-    Bool::new(handle_dismiss_shortcut(
-        &parse_keystroke(event),
-        event.isARepeat(),
-        &dismiss_keystrokes,
-        || unsafe {
-            let _: () = msg_send![panel, close];
-        },
-    ))
+    guarded!(Bool::NO, {
+        if event.r#type() != NSEventType::KeyDown {
+            return Bool::NO;
+        }
+        let is_key: bool = unsafe { msg_send![panel, isKeyWindow] };
+        if !is_key || !controls_panel(view, panel) {
+            return Bool::NO;
+        }
+        // close re-enters AppKit, so don't hold the borrow across it.
+        let dismiss_keystrokes = DISMISS_KEYSTROKES.with_borrow(Vec::clone);
+        Bool::new(handle_dismiss_shortcut(
+            &parse_keystroke(event),
+            event.isARepeat(),
+            &dismiss_keystrokes,
+            || unsafe {
+                let _: () = msg_send![panel, close];
+            },
+        ))
+    })
 }
 
 fn handle_dismiss_shortcut(
@@ -225,16 +231,18 @@ fn handle_dismiss_shortcut(
 }
 
 extern "C" fn count(view: &AnyObject, _: Sel, _: &AnyObject) -> NSInteger {
-    NSInteger::from(!item(view).is_null())
+    guarded!(0, { NSInteger::from(!item(view).is_null()) })
 }
 
 extern "C" fn item_at(view: &AnyObject, _: Sel, _: &AnyObject, index: NSInteger) -> *mut AnyObject {
-    if index != 0 {
-        return ptr::null_mut();
-    }
-    // SAFETY: the association holds a live NSURL (a QLPreviewItem) or nil.
-    unsafe { Retained::retain(item(view).cast_mut()) }
-        .map_or(ptr::null_mut(), Retained::autorelease_return)
+    guarded!(std::ptr::null_mut(), {
+        if index != 0 {
+            return ptr::null_mut();
+        }
+        // SAFETY: the association holds a live NSURL (a QLPreviewItem) or nil.
+        unsafe { Retained::retain(item(view).cast_mut()) }
+            .map_or(ptr::null_mut(), Retained::autorelease_return)
+    })
 }
 
 #[cfg(test)]

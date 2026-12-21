@@ -7,7 +7,7 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 | P0 | este commit | local | - |
 | P1 | - | local | - |
 | P2/P3 | - | local | - |
-| P5 | - | local | - |
+| P5 | este commit | local | - |
 | P6 | - | local | - |
 
 ## Línea base
