@@ -5,6 +5,7 @@ use crate::{
     events::platform_input_from_native,
     kTISPropertyInputSourceIsASCIICapable, kTISPropertyInputSourceType, kTISTypeKeyboardInputMode,
     main_thread_marker, ns_string, renderer,
+    window_resize::{ResizeDrag, resize_frame},
 };
 use anyhow::Result;
 use block2::RcBlock;
@@ -15,9 +16,9 @@ use gpui::{
     InputRegionTracker, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
     ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
     PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
-    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
-    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowParams, WindowVisibility, cursor_to_window, point, px, size,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, ResizeEdge,
+    SharedString, Size, SystemWindowTab, WindowAppearance, WindowBackgroundAppearance,
+    WindowBounds, WindowKind, WindowParams, WindowVisibility, cursor_to_window, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -76,6 +77,13 @@ use std::{
 };
 
 mod native_views;
+
+fn ns_rect_to_f64(rect: NSRect) -> Bounds<f64> {
+    Bounds::new(
+        point(rect.origin.x, rect.origin.y),
+        size(rect.size.width, rect.size.height),
+    )
+}
 
 const WINDOW_STATE_IVAR: &CStr = c"windowState";
 
@@ -757,6 +765,8 @@ struct MacWindowState {
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
     input_region: InputRegionTracker,
+    // Set by `start_window_resize`, cleared by the next left mouse down or up.
+    resize_drag: Option<ResizeDrag>,
     /// Reads the cursor while the input region has rectangles and the window is visible.
     input_region_timer: Option<InputRegionTimer>,
 }
@@ -1298,6 +1308,7 @@ impl MacWindow {
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
                     input_region: InputRegionTracker::new(None),
+                    resize_drag: None,
                     input_region_timer: None,
                 })
             });
@@ -2773,6 +2784,25 @@ impl PlatformWindow for MacWindow {
         }
     }
 
+    fn start_window_resize(&self, edge: ResizeEdge) {
+        let mut this = self.0.lock();
+        let window = this.native_window();
+        if this.simple_fullscreen_state.is_some()
+            || !window.styleMask().contains(NSWindowStyleMask::Resizable)
+            || window.isZoomed()
+        {
+            return;
+        }
+        let frame = window.frame();
+        // SAFETY: A class method of `NSEvent` that reads global mouse state on the main thread.
+        let mouse: NSPoint = unsafe { msg_send![class!(NSEvent), mouseLocation] };
+        this.resize_drag = Some(ResizeDrag {
+            edge,
+            start_frame: ns_rect_to_f64(frame),
+            start_mouse: point(mouse.x, mouse.y),
+        });
+    }
+
     fn can_start_external_drag(&self) -> bool {
         true
     }
@@ -3558,12 +3588,45 @@ extern "C" fn handle_view_event(this: &AnyObject, _: Sel, native_event: *mut Any
             }
         }
         match native_event_type {
+            NSEventType::LeftMouseDragged => {
+                if let Some(drag) = lock.resize_drag {
+                    let window = lock.native_window;
+                    // SAFETY: Reads the window's `minSize` and the global mouse location on
+                    // the main thread; `window` stays alive while `lock` is held.
+                    let (min, mouse): (NSSize, NSPoint) = unsafe {
+                        (
+                            msg_send![window, minSize],
+                            msg_send![class!(NSEvent), mouseLocation],
+                        )
+                    };
+                    let frame = resize_frame(
+                        drag.edge,
+                        drag.start_frame,
+                        drag.start_mouse,
+                        point(mouse.x, mouse.y),
+                        size(min.width, min.height),
+                    );
+                    // `setFrame:display:` calls back into the resize handlers, which lock the state.
+                    drop(lock);
+                    // SAFETY: `window` is the view's window and the frame is a valid rect.
+                    unsafe {
+                        let _: () = msg_send![window, setFrame: NSRect::new(
+                            NSPoint::new(frame.origin.x, frame.origin.y),
+                            NSSize::new(frame.size.width, frame.size.height),
+                        ), display: Bool::YES];
+                    }
+                    return;
+                }
+            }
             NSEventType::LeftMouseDown => {
+                // A drag whose `mouseUp:` never arrived must not resize on a later drag.
+                lock.resize_drag = None;
                 // AppKit owns `native_event` for the callback; retain it so the drag session can still
                 // be started later, once the pointer leaves the window.
                 lock.last_left_mouse_down_event = unsafe { Retained::retain(native_event) };
             }
             NSEventType::LeftMouseUp => {
+                lock.resize_drag = None;
                 lock.last_left_mouse_down_event = None;
             }
             _ => {}

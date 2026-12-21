@@ -6,9 +6,10 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 |--------|--------|--------|----------|
 | P0 | c2f6e191 + 1a31d823 | local | - |
 | P1 | d26ab730 + 95b09aa6 | local | - |
-| P2/P3 | este commit | local | - |
+| P2/P3 | c949e599 + 37e7df05 | local | - |
 | P5 | b68312d9 + b1eca1f3 | local | - |
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
+| P7 (Task 12) | este commit | local | - |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
