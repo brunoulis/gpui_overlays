@@ -51,12 +51,14 @@ Humo automático: arranca, sigue vivo a los 6 s y no escribe nada en stderr. Nad
 Todo lo de Windows queda pendiente de QA en Windows.
 
 ## Verificación automática (2026-12-21)
-Todos con `--features gpui_platform/runtime_shaders` en macOS:
+Cada comando tal como se ejecutó, con su propio flag:
 
-- `cargo test -p gpui panic_boundary` → 5 ok; `input_region` → 12 ok; `overlay_windows_ignore_inactive_frame_interval` → 1 ok.
-- `cargo test -p gpui_platform --test native` → 18 ok, 2 ignorados; `--test lifecycle` → 4 ok.
+- `cargo test -p gpui --features gpui_platform/runtime_shaders panic_boundary` → 5 ok; con `input_region` → 12 ok; con `overlay_windows_ignore_inactive_frame_interval` → 1 ok.
+- `cargo test -p gpui_platform --features gpui_platform/runtime_shaders --test native` → 18 ok, 2 ignorados; `--test lifecycle` → 4 ok.
 - `cargo test -p gpui_platform_macos --features runtime_shaders` → 42 ok + 12 ok (3 ignorados).
-- `cargo clippy -p gpui -p gpui_platform -p gpui_platform_macos -- -D warnings` → verde; también el ejemplo `overlay`.
+- `cargo clippy -p gpui -p gpui_platform -p gpui_platform_macos --features gpui_platform_macos/runtime_shaders -- -D warnings` → verde.
+  Con `--features gpui_platform/runtime_shaders` esa ejecución multi-`-p` falló por el Metal Toolchain.
+- `cargo clippy -p gpui --example overlay --features gpui_platform/runtime_shaders -- -D warnings` → verde.
 - `./script/release-notes check` → verde (273 notas).
 - Windows (manifest-free): `cargo check -p gpui_platform_windows --no-default-features --features gpui/default,d3d11 --target x86_64-pc-windows-msvc`,
   `cargo check -p gpui_platform --no-default-features --target x86_64-pc-windows-msvc` y clippy de `gpui_platform_windows` con `-D warnings` → verdes.

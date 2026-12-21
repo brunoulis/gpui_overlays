@@ -5,12 +5,12 @@
 
 #![cfg_attr(target_family = "wasm", no_main)]
 
-use std::time::Instant;
+use web_time::Instant;
 
 use gpui::{
-    App, Bounds, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point,
-    ResizeEdge, SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, div, overlay::OverlayOptions, point, prelude::*, px, rgb, rgba, size,
+    App, Bounds, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge,
+    SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, div, overlay::OverlayOptions, point, prelude::*, px, rgb, rgba, size,
 };
 use gpui_platform::application;
 
@@ -59,8 +59,6 @@ impl Render for OverlayView {
             .size_full()
             .relative()
             .bg(rgba(0x101820cc))
-            .border_1()
-            .border_color(rgb(0x4aa3ff))
             .rounded_lg()
             .text_color(rgb(0xffffff))
             .on_mouse_down(
@@ -76,6 +74,14 @@ impl Render for OverlayView {
                         None => window.start_window_move(),
                     }
                 }),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .border_1()
+                    .border_color(rgb(0x4aa3ff))
+                    .rounded_lg(),
             )
             .child(
                 div()
