@@ -326,7 +326,7 @@ fn container_class() -> &'static AnyClass {
 /// otherwise offer it whether or not the view has keyboard input. The window
 /// offers key equivalents to the view that has keyboard input itself.
 extern "C" fn container_perform_key_equivalent(_: &AnyObject, _: Sel, _: *mut AnyObject) -> Bool {
-    Bool::NO
+    guarded!(Bool::NO, { Bool::NO })
 }
 
 /// Shows the scene's native view background behind the window's content.
@@ -817,22 +817,30 @@ fn hit_test_native_view(
 
 /// Lets mouse events that GPUI routes to a native view fall through to it.
 extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObject {
-    // SAFETY: `this` is the live GPUI view, whose state outlives it.
-    unsafe {
-        // AppKit can ask while the view is being torn down, after its state
-        // has gone and it has left its superview.
-        let superview: *mut AnyObject = msg_send![this, superview];
-        if let Some(window_state) = window_state_if_set(this)
-            && !superview.is_null()
+    guarded!(
         {
-            let position_in_window: NSPoint =
-                msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
-            if hit_test_native_view(&window_state, position_in_window).is_some() {
-                return ptr::null_mut();
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, class!(NSView)), hitTest: point] }
+        },
+        {
+            // SAFETY: `this` is the live GPUI view, whose state outlives it.
+            unsafe {
+                // AppKit can ask while the view is being torn down, after its state
+                // has gone and it has left its superview.
+                let superview: *mut AnyObject = msg_send![this, superview];
+                if let Some(window_state) = window_state_if_set(this)
+                    && !superview.is_null()
+                {
+                    let position_in_window: NSPoint =
+                        msg_send![superview, convertPoint: point, toView: ptr::null::<AnyObject>()];
+                    if hit_test_native_view(&window_state, position_in_window).is_some() {
+                        return ptr::null_mut();
+                    }
+                }
+                msg_send![super(this, class!(NSView)), hitTest: point]
             }
         }
-        msg_send![super(this, class!(NSView)), hitTest: point]
-    }
+    )
 }
 
 /// Notes which native view a mouse-down is headed for while AppKit delivers it,
@@ -844,117 +852,131 @@ extern "C" fn hit_test(this: &AnyObject, _: Sel, point: NSPoint) -> *mut AnyObje
 /// in front of the view keep the press as it would keep it from an element
 /// behind it, by stopping its propagation or preventing its default.
 extern "C" fn send_event(this: &AnyObject, _: Sel, event: *mut AnyObject) {
-    // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
-    unsafe {
-        let superclass = window_superclass(this);
-        let Some(window_state) = window_state_if_set(this) else {
-            return msg_send![super(this, superclass), sendEvent: event];
-        };
-        if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
-            let key_code: u16 = msg_send![event, keyCode];
-            if offer_key_down_before_native_view(&window_state, key_down) {
-                note_key_taken_before_view(&window_state, key_code, true);
-                return;
-            }
-            note_key_taken_before_view(&window_state, key_code, false);
-            window_state.lock().native_views.delivering_key_down = true;
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-            window_state.lock().native_views.delivering_key_down = false;
-            return;
-        }
-
-        let event_type: NSEventType = msg_send![event, type];
-        if event_type == NSEventType::KeyUp {
-            let key_code: u16 = msg_send![event, keyCode];
-            let was_taken = window_state.try_lock().is_some_and(|mut lock| {
-                let taken = &mut lock.native_views.keys_taken_before_view;
-                let count = taken.len();
-                taken.retain(|taken| *taken != key_code);
-                taken.len() != count
-            });
-            if was_taken {
-                if let Some(key_up) = platform_input_from_native(event, None) {
-                    pass_input_to_gpui(&window_state, key_up);
-                }
-                return;
-            }
-        }
-        if event_type == NSEventType::FlagsChanged {
-            // The view with keyboard input is sent the change, and GPUI isn't,
-            // though what GPUI draws can depend on the modifiers held.
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-            if let Some(modifiers_changed) =
-                modifiers_changed_beside_view(&window_state, this, event)
-            {
-                pass_input_to_gpui(&window_state, modifiers_changed);
-            }
-            return;
-        }
-        if event_type == NSEventType::MouseMoved {
-            let position: NSPoint = msg_send![event, locationInWindow];
-            update_pointer_over_view(&window_state, position);
-        }
-        let clicked = if matches!(
-            event_type,
-            NSEventType::LeftMouseDown | NSEventType::RightMouseDown | NSEventType::OtherMouseDown
-        ) {
-            let position: NSPoint = msg_send![event, locationInWindow];
-            // GPUI knows where its own content leaves a native view uncovered,
-            // but not what else AppKit has in front of the view there.
-            hit_test_native_view(&window_state, position)
-                .and_then(|_| native_view_under_press(&window_state, this, position))
-        } else {
-            None
-        };
-        if clicked.is_none() {
-            let is_release = matches!(
-                event_type,
-                NSEventType::LeftMouseUp | NSEventType::RightMouseUp | NSEventType::OtherMouseUp
-            );
-            // GPUI was told of the press, so it is told of the release too, or
-            // it would go on treating the button as held.
-            let release = is_release
-                .then(|| {
-                    let button: isize = msg_send![event, buttonNumber];
-                    let mut lock = window_state.try_lock()?;
-                    lock.native_views
-                        .take_button_pressed_in_view(button)
-                        .then(|| lock.content_size().height)
-                })
-                .flatten()
-                .and_then(|window_height| platform_input_from_native(event, Some(window_height)));
-            let _: () = msg_send![super(this, superclass), sendEvent: event];
-            if let Some(release) = release {
-                pass_input_to_gpui(&window_state, release);
-            }
-            return;
-        }
-        let button: isize = msg_send![event, buttonNumber];
-        let window_height = {
-            let mut lock = window_state.lock();
-            lock.native_views.clicked = clicked;
-            lock.content_size().height
-        };
-        // GPUI goes first, so that focus it moves in response, such as a dismissed
-        // popover restoring focus, doesn't take keyboard input back from the view.
-        let kept_by_gpui = platform_input_from_native(event, Some(window_height))
-            .is_some_and(|mouse_down| gpui_keeps_press(&window_state, mouse_down));
+    guarded!(
         {
-            let mut lock = window_state.lock();
-            if kept_by_gpui {
-                // AppKit sends the drag and the release to whichever view it
-                // gives the press, so the GPUI view has to be given this one.
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, window_superclass(this)), sendEvent: event] }
+        },
+        {
+            // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
+            unsafe {
+                let superclass = window_superclass(this);
+                let Some(window_state) = window_state_if_set(this) else {
+                    return msg_send![super(this, superclass), sendEvent: event];
+                };
+                if let Some(key_down) = key_down_for_native_view(&window_state, this, event) {
+                    let key_code: u16 = msg_send![event, keyCode];
+                    if offer_key_down_before_native_view(&window_state, key_down) {
+                        note_key_taken_before_view(&window_state, key_code, true);
+                        return;
+                    }
+                    note_key_taken_before_view(&window_state, key_code, false);
+                    window_state.lock().native_views.delivering_key_down = true;
+                    let _: () = msg_send![super(this, superclass), sendEvent: event];
+                    window_state.lock().native_views.delivering_key_down = false;
+                    return;
+                }
+
+                let event_type: NSEventType = msg_send![event, type];
+                if event_type == NSEventType::KeyUp {
+                    let key_code: u16 = msg_send![event, keyCode];
+                    let was_taken = window_state.try_lock().is_some_and(|mut lock| {
+                        let taken = &mut lock.native_views.keys_taken_before_view;
+                        let count = taken.len();
+                        taken.retain(|taken| *taken != key_code);
+                        taken.len() != count
+                    });
+                    if was_taken {
+                        if let Some(key_up) = platform_input_from_native(event, None) {
+                            pass_input_to_gpui(&window_state, key_up);
+                        }
+                        return;
+                    }
+                }
+                if event_type == NSEventType::FlagsChanged {
+                    // The view with keyboard input is sent the change, and GPUI isn't,
+                    // though what GPUI draws can depend on the modifiers held.
+                    let _: () = msg_send![super(this, superclass), sendEvent: event];
+                    if let Some(modifiers_changed) =
+                        modifiers_changed_beside_view(&window_state, this, event)
+                    {
+                        pass_input_to_gpui(&window_state, modifiers_changed);
+                    }
+                    return;
+                }
+                if event_type == NSEventType::MouseMoved {
+                    let position: NSPoint = msg_send![event, locationInWindow];
+                    update_pointer_over_view(&window_state, position);
+                }
+                let clicked = if matches!(
+                    event_type,
+                    NSEventType::LeftMouseDown
+                        | NSEventType::RightMouseDown
+                        | NSEventType::OtherMouseDown
+                ) {
+                    let position: NSPoint = msg_send![event, locationInWindow];
+                    // GPUI knows where its own content leaves a native view uncovered,
+                    // but not what else AppKit has in front of the view there.
+                    hit_test_native_view(&window_state, position)
+                        .and_then(|_| native_view_under_press(&window_state, this, position))
+                } else {
+                    None
+                };
+                if clicked.is_none() {
+                    let is_release = matches!(
+                        event_type,
+                        NSEventType::LeftMouseUp
+                            | NSEventType::RightMouseUp
+                            | NSEventType::OtherMouseUp
+                    );
+                    // GPUI was told of the press, so it is told of the release too, or
+                    // it would go on treating the button as held.
+                    let release = is_release
+                        .then(|| {
+                            let button: isize = msg_send![event, buttonNumber];
+                            let mut lock = window_state.try_lock()?;
+                            lock.native_views
+                                .take_button_pressed_in_view(button)
+                                .then(|| lock.content_size().height)
+                        })
+                        .flatten()
+                        .and_then(|window_height| {
+                            platform_input_from_native(event, Some(window_height))
+                        });
+                    let _: () = msg_send![super(this, superclass), sendEvent: event];
+                    if let Some(release) = release {
+                        pass_input_to_gpui(&window_state, release);
+                    }
+                    return;
+                }
+                let button: isize = msg_send![event, buttonNumber];
+                let window_height = {
+                    let mut lock = window_state.lock();
+                    lock.native_views.clicked = clicked;
+                    lock.content_size().height
+                };
+                // GPUI goes first, so that focus it moves in response, such as a dismissed
+                // popover restoring focus, doesn't take keyboard input back from the view.
+                let kept_by_gpui = platform_input_from_native(event, Some(window_height))
+                    .is_some_and(|mouse_down| gpui_keeps_press(&window_state, mouse_down));
+                {
+                    let mut lock = window_state.lock();
+                    if kept_by_gpui {
+                        // AppKit sends the drag and the release to whichever view it
+                        // gives the press, so the GPUI view has to be given this one.
+                        lock.native_views.clicked = None;
+                        lock.native_views.delivering_press_kept_by_gpui = true;
+                    } else {
+                        lock.native_views.note_button_pressed_in_view(button);
+                    }
+                }
+                let _: () = msg_send![super(this, superclass), sendEvent: event];
+                let mut lock = window_state.lock();
                 lock.native_views.clicked = None;
-                lock.native_views.delivering_press_kept_by_gpui = true;
-            } else {
-                lock.native_views.note_button_pressed_in_view(button);
+                lock.native_views.delivering_press_kept_by_gpui = false;
             }
         }
-        let _: () = msg_send![super(this, superclass), sendEvent: event];
-        let mut lock = window_state.lock();
-        lock.native_views.clicked = None;
-        lock.native_views.delivering_press_kept_by_gpui = false;
-    }
+    )
 }
 
 /// The native view that AppKit delivers a mouse press at this position to, if
@@ -1050,77 +1072,88 @@ pub(super) fn native_view_sets_cursor(state: &MacWindowState) -> bool {
 }
 
 extern "C" fn make_first_responder(this: &AnyObject, _: Sel, responder: *mut AnyObject) -> Bool {
-    // SAFETY: `this` is a live GPUI window and `responder` is null or a live responder.
-    unsafe {
-        let superclass = window_superclass(this);
-        let Some(window_state) = window_state_if_set(this) else {
-            return msg_send![super(this, superclass), makeFirstResponder: responder];
-        };
-        // The state is locked while a window is still being set up, before it has native views.
-        let Some(lock) = window_state.try_lock() else {
-            return msg_send![super(this, superclass), makeFirstResponder: responder];
-        };
-        if lock.native_views.views.is_empty() {
-            drop(lock);
-            return msg_send![super(this, superclass), makeFirstResponder: responder];
-        }
-        let views = &lock.native_views;
-        let gpui_view = lock.native_view.as_ptr();
-        let native_window = lock.native_window;
-        let current: *mut AnyObject = msg_send![this, firstResponder];
-        let current = views.holder(current, native_window, gpui_view);
-        let requested = views.holder(responder, native_window, gpui_view);
-        let focused = views.focused();
-        let clicked = views.clicked;
-        let requested_is_shown =
-            matches!(requested, InputHolder::NativeView(id) if views.shown(id).is_some());
-        drop(lock);
-
-        let voice_over_enabled: bool =
-            msg_send![&*NSWorkspace::sharedWorkspace(), isVoiceOverEnabled];
-        let voice_over_reaches_it = voice_over_enabled && requested_is_shown;
-        if !may_take_input(requested, current, focused, clicked, voice_over_reaches_it) {
-            return Bool::NO;
-        }
-
-        let accepted: Bool = msg_send![super(this, superclass), makeFirstResponder: responder];
-        if !accepted.as_bool() {
-            return accepted;
-        }
-
-        if let InputHolder::NativeView(requested) = requested {
-            // AppKit reports success even when the view declines to become first
-            // responder, which leaves the window itself with keyboard input.
-            let took_input = {
-                let mut lock = window_state.lock();
+    guarded!(
+        {
+            // SAFETY: chains to the superclass as the body does.
+            unsafe {
+                msg_send![super(this, window_superclass(this)), makeFirstResponder: responder]
+            }
+        },
+        {
+            // SAFETY: `this` is a live GPUI window and `responder` is null or a live responder.
+            unsafe {
+                let superclass = window_superclass(this);
+                let Some(window_state) = window_state_if_set(this) else {
+                    return msg_send![super(this, superclass), makeFirstResponder: responder];
+                };
+                // The state is locked while a window is still being set up, before it has native views.
+                let Some(lock) = window_state.try_lock() else {
+                    return msg_send![super(this, superclass), makeFirstResponder: responder];
+                };
+                if lock.native_views.views.is_empty() {
+                    drop(lock);
+                    return msg_send![super(this, superclass), makeFirstResponder: responder];
+                }
+                let views = &lock.native_views;
+                let gpui_view = lock.native_view.as_ptr();
+                let native_window = lock.native_window;
                 let current: *mut AnyObject = msg_send![this, firstResponder];
-                let views = &mut lock.native_views;
-                let took_input = views.containing(current) == Some(requested);
-                if !took_input {
-                    views.declined = Some(requested);
-                } else if views.declined == Some(requested) {
-                    views.declined = None;
+                let current = views.holder(current, native_window, gpui_view);
+                let requested = views.holder(responder, native_window, gpui_view);
+                let focused = views.focused();
+                let clicked = views.clicked;
+                let requested_is_shown =
+                    matches!(requested, InputHolder::NativeView(id) if views.shown(id).is_some());
+                drop(lock);
+
+                let voice_over_enabled: bool =
+                    msg_send![&*NSWorkspace::sharedWorkspace(), isVoiceOverEnabled];
+                let voice_over_reaches_it = voice_over_enabled && requested_is_shown;
+                if !may_take_input(requested, current, focused, clicked, voice_over_reaches_it) {
+                    return Bool::NO;
                 }
-                took_input
-            };
-            if took_input && focused.is_none_or(|focused| focused.id != requested) {
-                let callback = window_state.lock().native_views.focused_callback.take();
-                if let Some(mut callback) = callback {
-                    callback(requested);
-                    window_state.lock().native_views.focused_callback = Some(callback);
+
+                let accepted: Bool =
+                    msg_send![super(this, superclass), makeFirstResponder: responder];
+                if !accepted.as_bool() {
+                    return accepted;
                 }
+
+                if let InputHolder::NativeView(requested) = requested {
+                    // AppKit reports success even when the view declines to become first
+                    // responder, which leaves the window itself with keyboard input.
+                    let took_input = {
+                        let mut lock = window_state.lock();
+                        let current: *mut AnyObject = msg_send![this, firstResponder];
+                        let views = &mut lock.native_views;
+                        let took_input = views.containing(current) == Some(requested);
+                        if !took_input {
+                            views.declined = Some(requested);
+                        } else if views.declined == Some(requested) {
+                            views.declined = None;
+                        }
+                        took_input
+                    };
+                    if took_input && focused.is_none_or(|focused| focused.id != requested) {
+                        let callback = window_state.lock().native_views.focused_callback.take();
+                        if let Some(mut callback) = callback {
+                            callback(requested);
+                            window_state.lock().native_views.focused_callback = Some(callback);
+                        }
+                    }
+                }
+                // GPUI records a view that took keyboard input as focused when it follows.
+                // If it could not, such as while the window's focus is disabled, this takes
+                // first responder back so the two never disagree. Anything else that moved
+                // first responder away from the view GPUI has focused is undone too, such as
+                // AppKit handing it to the window itself, or a full screen transition
+                // restoring it to the GPUI view. A view that declined keyboard input isn't
+                // asked again, and the GPUI view takes it.
+                reconcile_first_responder(&window_state);
+                accepted
             }
         }
-        // GPUI records a view that took keyboard input as focused when it follows.
-        // If it could not, such as while the window's focus is disabled, this takes
-        // first responder back so the two never disagree. Anything else that moved
-        // first responder away from the view GPUI has focused is undone too, such as
-        // AppKit handing it to the window itself, or a full screen transition
-        // restoring it to the GPUI view. A view that declined keyboard input isn't
-        // asked again, and the GPUI view takes it.
-        reconcile_first_responder(&window_state);
-        accepted
-    }
+    )
 }
 
 /// Returns the key press `event` describes, if a native view would receive it.
@@ -1273,45 +1306,53 @@ extern "C" fn window_perform_key_equivalent(
     _: Sel,
     event: *mut AnyObject,
 ) -> Bool {
-    // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
-    unsafe {
-        let superclass = window_superclass(this);
-        let Some(window_state) = window_state_if_set(this) else {
-            return msg_send![super(this, superclass), performKeyEquivalent: event];
-        };
-        let Some(key_down) = key_down_for_native_view(&window_state, this, event) else {
-            return msg_send![super(this, superclass), performKeyEquivalent: event];
-        };
-        let delivering_key_down = window_state.lock().native_views.delivering_key_down;
-        if !delivering_key_down
-            && offer_key_down_before_native_view(&window_state, key_down.clone())
+    guarded!(
         {
-            let key_code: u16 = msg_send![event, keyCode];
-            note_key_taken_before_view(&window_state, key_code, true);
-            return Bool::YES;
-        }
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, window_superclass(this)), performKeyEquivalent: event] }
+        },
+        {
+            // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
+            unsafe {
+                let superclass = window_superclass(this);
+                let Some(window_state) = window_state_if_set(this) else {
+                    return msg_send![super(this, superclass), performKeyEquivalent: event];
+                };
+                let Some(key_down) = key_down_for_native_view(&window_state, this, event) else {
+                    return msg_send![super(this, superclass), performKeyEquivalent: event];
+                };
+                let delivering_key_down = window_state.lock().native_views.delivering_key_down;
+                if !delivering_key_down
+                    && offer_key_down_before_native_view(&window_state, key_down.clone())
+                {
+                    let key_code: u16 = msg_send![event, keyCode];
+                    note_key_taken_before_view(&window_state, key_code, true);
+                    return Bool::YES;
+                }
 
-        let view = native_view_with_keyboard_input(&window_state, this);
-        window_state.lock().native_views.routing_key_equivalent = true;
-        let mut performed = match &view {
-            Some(view) => msg_send![&**view, performKeyEquivalent: event],
-            None => Bool::NO,
-        };
-        if !performed.as_bool() {
-            // The rest of the window is asked next, such as a control in the titlebar.
-            performed = msg_send![super(this, superclass), performKeyEquivalent: event];
-        }
-        window_state.lock().native_views.routing_key_equivalent = false;
-        if performed.as_bool() || delivering_key_down {
-            return performed;
-        }
+                let view = native_view_with_keyboard_input(&window_state, this);
+                window_state.lock().native_views.routing_key_equivalent = true;
+                let mut performed = match &view {
+                    Some(view) => msg_send![&**view, performKeyEquivalent: event],
+                    None => Bool::NO,
+                };
+                if !performed.as_bool() {
+                    // The rest of the window is asked next, such as a control in the titlebar.
+                    performed = msg_send![super(this, superclass), performKeyEquivalent: event];
+                }
+                window_state.lock().native_views.routing_key_equivalent = false;
+                if performed.as_bool() || delivering_key_down {
+                    return performed;
+                }
 
-        // No view performed it. For a web view that means the page has already
-        // seen the key and left it, since a web view claims every key equivalent
-        // the first time and sends back the ones its page doesn't use.
-        window_state.lock().native_views.passed_up_key_equivalent = Retained::retain(event);
-        Bool::new(pass_key_down_to_gpui(&window_state, key_down))
-    }
+                // No view performed it. For a web view that means the page has already
+                // seen the key and left it, since a web view claims every key equivalent
+                // the first time and sends back the ones its page doesn't use.
+                window_state.lock().native_views.passed_up_key_equivalent = Retained::retain(event);
+                Bool::new(pass_key_down_to_gpui(&window_state, key_down))
+            }
+        }
+    )
 }
 
 /// The attached view that first responder is, or is inside.
@@ -1333,27 +1374,35 @@ unsafe fn native_view_with_keyboard_input(
 
 /// Gives GPUI a key press that came back up the responder chain unused.
 extern "C" fn window_key_down(this: &AnyObject, _: Sel, event: *mut AnyObject) {
-    // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
-    unsafe {
-        let superclass = window_superclass(this);
-        let Some(window_state) = window_state_if_set(this) else {
-            return msg_send![super(this, superclass), keyDown: event];
-        };
-        let Some(key_down) = key_down_for_native_view(&window_state, this, event) else {
-            return msg_send![super(this, superclass), keyDown: event];
-        };
-        let passed_up = window_state
-            .lock()
-            .native_views
-            .passed_up_key_equivalent
-            .take();
-        let already_passed_up =
-            passed_up.is_some_and(|passed_up| ptr::eq(Retained::as_ptr(&passed_up), event));
-        if !already_passed_up {
-            pass_key_down_to_gpui(&window_state, key_down);
+    guarded!(
+        {
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, window_superclass(this)), keyDown: event] }
+        },
+        {
+            // SAFETY: `this` is a live GPUI window and `event` a live `NSEvent`.
+            unsafe {
+                let superclass = window_superclass(this);
+                let Some(window_state) = window_state_if_set(this) else {
+                    return msg_send![super(this, superclass), keyDown: event];
+                };
+                let Some(key_down) = key_down_for_native_view(&window_state, this, event) else {
+                    return msg_send![super(this, superclass), keyDown: event];
+                };
+                let passed_up = window_state
+                    .lock()
+                    .native_views
+                    .passed_up_key_equivalent
+                    .take();
+                let already_passed_up =
+                    passed_up.is_some_and(|passed_up| ptr::eq(Retained::as_ptr(&passed_up), event));
+                if !already_passed_up {
+                    pass_key_down_to_gpui(&window_state, key_down);
+                }
+                // The window's own handling of an unused key press is to beep.
+            }
         }
-        // The window's own handling of an unused key press is to beep.
-    }
+    )
 }
 
 /// Whether the window is routing the current key equivalent itself.
@@ -1396,74 +1445,90 @@ fn update_accessibility_focus(window_state: &Rc<Mutex<MacWindowState>>, is_first
 }
 
 extern "C" fn become_first_responder(this: &AnyObject, _: Sel) -> Bool {
-    // SAFETY: `this` is the live GPUI view, whose state outlives it.
-    unsafe {
-        let accepted: Bool = msg_send![super(this, class!(NSView)), becomeFirstResponder];
-        let Some(window_state) = window_state_if_set(this) else {
-            return accepted;
-        };
-        // The state is locked while the window is still being set up.
-        let Some(lock) = window_state.try_lock() else {
-            return accepted;
-        };
-        if !accepted.as_bool() || lock.native_views.views.is_empty() {
-            return accepted;
+    guarded!(
+        {
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, class!(NSView)), becomeFirstResponder] }
+        },
+        {
+            // SAFETY: `this` is the live GPUI view, whose state outlives it.
+            unsafe {
+                let accepted: Bool = msg_send![super(this, class!(NSView)), becomeFirstResponder];
+                let Some(window_state) = window_state_if_set(this) else {
+                    return accepted;
+                };
+                // The state is locked while the window is still being set up.
+                let Some(lock) = window_state.try_lock() else {
+                    return accepted;
+                };
+                if !accepted.as_bool() || lock.native_views.views.is_empty() {
+                    return accepted;
+                }
+                // A native first responder consumes modifier changes, so GPUI may have missed
+                // some. GPUI can be in the middle of an update here, so report them afterwards.
+                let executor = lock.foreground_executor.clone();
+                drop(lock);
+                update_accessibility_focus(&window_state, true);
+                executor
+                    .spawn(async move {
+                        let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
+                            modifiers: current_modifiers(),
+                            capslock: current_capslock(),
+                        });
+                        let mut lock = window_state.lock();
+                        let unchanged = matches!(
+                            (&lock.previous_modifiers_changed_event, &event),
+                            (
+                                Some(PlatformInput::ModifiersChanged(previous)),
+                                PlatformInput::ModifiersChanged(current),
+                            ) if previous.modifiers == current.modifiers
+                                && previous.capslock == current.capslock
+                        );
+                        if unchanged {
+                            return;
+                        }
+                        lock.previous_modifiers_changed_event = Some(event.clone());
+                        if let Some(mut callback) = lock.event_callback.take() {
+                            drop(lock);
+                            callback(event);
+                            window_state.lock().event_callback = Some(callback);
+                        }
+                    })
+                    .detach();
+                accepted
+            }
         }
-        // A native first responder consumes modifier changes, so GPUI may have missed
-        // some. GPUI can be in the middle of an update here, so report them afterwards.
-        let executor = lock.foreground_executor.clone();
-        drop(lock);
-        update_accessibility_focus(&window_state, true);
-        executor
-            .spawn(async move {
-                let event = PlatformInput::ModifiersChanged(ModifiersChangedEvent {
-                    modifiers: current_modifiers(),
-                    capslock: current_capslock(),
-                });
-                let mut lock = window_state.lock();
-                let unchanged = matches!(
-                    (&lock.previous_modifiers_changed_event, &event),
-                    (
-                        Some(PlatformInput::ModifiersChanged(previous)),
-                        PlatformInput::ModifiersChanged(current),
-                    ) if previous.modifiers == current.modifiers
-                        && previous.capslock == current.capslock
-                );
-                if unchanged {
-                    return;
-                }
-                lock.previous_modifiers_changed_event = Some(event.clone());
-                if let Some(mut callback) = lock.event_callback.take() {
-                    drop(lock);
-                    callback(event);
-                    window_state.lock().event_callback = Some(callback);
-                }
-            })
-            .detach();
-        accepted
-    }
+    )
 }
 
 extern "C" fn resign_first_responder(this: &AnyObject, _: Sel) -> Bool {
-    // SAFETY: `this` is the live GPUI view, whose state outlives it.
-    unsafe {
-        let accepted: Bool = msg_send![super(this, class!(NSView)), resignFirstResponder];
-        let Some(window_state) = window_state_if_set(this) else {
-            return accepted;
-        };
-        let has_native_views = window_state
-            .try_lock()
-            .is_some_and(|lock| !lock.native_views.views.is_empty());
-        if accepted.as_bool() && has_native_views {
-            // Keyboard input is leaving GPUI, so an unfinished composition ends here,
-            // as it would in a native text view.
-            with_input_handler(this, |input_handler| input_handler.unmark_text());
-            let input_context: *mut AnyObject = msg_send![this, inputContext];
-            let _: () = msg_send![input_context, discardMarkedText];
-            update_accessibility_focus(&window_state, false);
+    guarded!(
+        {
+            // SAFETY: chains to the superclass as the body does.
+            unsafe { msg_send![super(this, class!(NSView)), resignFirstResponder] }
+        },
+        {
+            // SAFETY: `this` is the live GPUI view, whose state outlives it.
+            unsafe {
+                let accepted: Bool = msg_send![super(this, class!(NSView)), resignFirstResponder];
+                let Some(window_state) = window_state_if_set(this) else {
+                    return accepted;
+                };
+                let has_native_views = window_state
+                    .try_lock()
+                    .is_some_and(|lock| !lock.native_views.views.is_empty());
+                if accepted.as_bool() && has_native_views {
+                    // Keyboard input is leaving GPUI, so an unfinished composition ends here,
+                    // as it would in a native text view.
+                    with_input_handler(this, |input_handler| input_handler.unmark_text());
+                    let input_context: *mut AnyObject = msg_send![this, inputContext];
+                    let _: () = msg_send![input_context, discardMarkedText];
+                    update_accessibility_focus(&window_state, false);
+                }
+                accepted
+            }
         }
-        accepted
-    }
+    )
 }
 
 #[cfg(test)]

@@ -13,6 +13,7 @@ use crate::desktop;
 const CHILD: &str = "GPUI_LIFECYCLE_SCENARIO";
 const COMPLETED: &str = "GPUI shutdown completed";
 const PANIC_EXIT_CODE: i32 = 42;
+const FRAMES_BEFORE_PANIC: usize = 20;
 
 #[derive(Clone, Copy)]
 enum Scenario {
@@ -130,7 +131,8 @@ struct PanickingView {
 impl Render for PanickingView {
     fn render(&mut self, window: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         self.frames += 1;
-        assert!(self.frames < 2, "lifecycle render panic");
+        // Late enough that the display link, not `displayLayer:`, drives the frames.
+        assert!(self.frames < FRAMES_BEFORE_PANIC, "lifecycle render panic");
         // Keep frames coming so a second one is rendered.
         window.request_animation_frame();
         div().size_full().bg(rgb(0x505050))

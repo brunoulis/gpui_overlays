@@ -1190,9 +1190,11 @@ impl MacWindow {
                                 .displayLinkWithTarget_selector(target, selector)
                         },
                         move || {
-                            if let Some(window_state) = weak_state.upgrade() {
-                                display_link_frame(&window_state);
-                            }
+                            guarded!((), {
+                                if let Some(window_state) = weak_state.upgrade() {
+                                    display_link_frame(&window_state);
+                                }
+                            })
                         },
                     ))
                 });
@@ -2929,26 +2931,51 @@ unsafe fn drop_window_state(object: &AnyObject) {
     }
 }
 
+/// Detaches the window state without dropping it. Used once GPUI is poisoned: the state
+/// may be half updated, so it is leaked, but the superclass must still deallocate.
+unsafe fn leak_window_state(object: &AnyObject) {
+    // SAFETY: The ivar exists on every GPUI window and view class.
+    unsafe {
+        let ivar = object
+            .class()
+            .instance_variable(WINDOW_STATE_IVAR)
+            .expect("GPUI window state ivar");
+        *ivar.load_ptr::<*mut c_void>(object) = ptr::null_mut();
+    }
+}
+
 extern "C" fn yes(_: &AnyObject, _: Sel) -> Bool {
     Bool::YES
 }
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
-    guarded!((), {
+    guarded!(
         unsafe {
-            drop_window_state(this);
+            leak_window_state(this);
             let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+        },
+        {
+            unsafe {
+                drop_window_state(this);
+                let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
+            }
         }
-    })
+    )
 }
 
 extern "C" fn dealloc_view(this: &AnyObject, _: Sel) {
-    guarded!((), {
+    guarded!(
         unsafe {
-            drop_window_state(this);
+            leak_window_state(this);
             let _: () = msg_send![super(this, class!(NSView)), dealloc];
+        },
+        {
+            unsafe {
+                drop_window_state(this);
+                let _: () = msg_send![super(this, class!(NSView)), dealloc];
+            }
         }
-    })
+    )
 }
 
 fn add_mouse_tracking_area(native_view: &NSView) {
@@ -3022,13 +3049,15 @@ pub(crate) unsafe fn native_cursor(style: CursorStyle) -> *mut AnyObject {
 }
 
 extern "C" fn reset_cursor_rects(this: &AnyObject, _: Sel) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
+    }
     guarded!((), {
         // SAFETY: AppKit invokes cursor-rect updates on the main thread for GPUIView instances,
         // whose WINDOW_STATE_IVAR is initialized when the view is created. The cursor registered
         // below is a valid NSCursor.
         unsafe {
-            let _: () = msg_send![super(this, class!(NSView)), resetCursorRects];
-
             let window_state = get_window_state(this);
             let cursor_style = {
                 let lock = window_state.lock();
@@ -3855,35 +3884,40 @@ extern "C" fn window_should_close(this: &AnyObject, _: Sel, _: *mut AnyObject) -
 }
 
 extern "C" fn close_window(this: &AnyObject, _: Sel) {
-    guarded!((), {
+    guarded!(
         unsafe {
-            let (native_view, close_callback, simple_fullscreen_state) = {
-                let window_state = get_window_state(this);
-                let mut lock = window_state.as_ref().lock();
-                let was_closed = lock.closed.swap(true, Ordering::AcqRel);
-                (
-                    (!was_closed).then_some(lock.native_view),
-                    lock.close_callback.take(),
-                    lock.simple_fullscreen_state.take(),
-                )
-            };
-
-            if let Some(native_view) = native_view {
-                crate::quick_look::window_will_close(native_view.as_ref());
-            }
-            if simple_fullscreen_state.is_some()
-                && let Some(marker) = main_thread_marker()
-            {
-                pop_simple_fullscreen_presentation_options(marker);
-            }
-
-            if let Some(callback) = close_callback {
-                callback();
-            }
-
             let _: () = msg_send![super(this, class!(NSWindow)), close];
+        },
+        {
+            unsafe {
+                let (native_view, close_callback, simple_fullscreen_state) = {
+                    let window_state = get_window_state(this);
+                    let mut lock = window_state.as_ref().lock();
+                    let was_closed = lock.closed.swap(true, Ordering::AcqRel);
+                    (
+                        (!was_closed).then_some(lock.native_view),
+                        lock.close_callback.take(),
+                        lock.simple_fullscreen_state.take(),
+                    )
+                };
+
+                if let Some(native_view) = native_view {
+                    crate::quick_look::window_will_close(native_view.as_ref());
+                }
+                if simple_fullscreen_state.is_some()
+                    && let Some(marker) = main_thread_marker()
+                {
+                    pop_simple_fullscreen_presentation_options(marker);
+                }
+
+                if let Some(callback) = close_callback {
+                    callback();
+                }
+
+                let _: () = msg_send![super(this, class!(NSWindow)), close];
+            }
         }
-    })
+    )
 }
 
 extern "C" fn make_backing_layer(this: &AnyObject, _: Sel) -> *mut AnyObject {
@@ -3902,43 +3936,48 @@ extern "C" fn view_did_change_backing_properties(this: &AnyObject, _: Sel) {
 }
 
 extern "C" fn set_frame_size(this: &AnyObject, _: Sel, size: NSSize) {
-    guarded!((), {
-        fn convert(value: NSSize) -> Size<Pixels> {
-            Size {
-                width: px(value.width as f32),
-                height: px(value.height as f32),
-            }
-        }
-
-        let window_state = unsafe { get_window_state(this) };
-        let mut lock = window_state.as_ref().lock();
-
-        let new_size = convert(size);
-        let old_size = unsafe {
-            let old_frame: NSRect = msg_send![this, frame];
-            convert(old_frame.size)
-        };
-
-        if old_size == new_size {
-            return;
-        }
-
+    guarded!(
         unsafe {
             let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
-        }
+        },
+        {
+            fn convert(value: NSSize) -> Size<Pixels> {
+                Size {
+                    width: px(value.width as f32),
+                    height: px(value.height as f32),
+                }
+            }
 
-        let scale_factor = lock.scale_factor();
-        let drawable_size = new_size.to_device_pixels(scale_factor);
-        lock.renderer.update_drawable_size(drawable_size);
+            let window_state = unsafe { get_window_state(this) };
+            let mut lock = window_state.as_ref().lock();
 
-        if let Some(mut callback) = lock.resize_callback.take() {
-            let content_size = lock.content_size();
+            let new_size = convert(size);
+            let old_size = unsafe {
+                let old_frame: NSRect = msg_send![this, frame];
+                convert(old_frame.size)
+            };
+
+            if old_size == new_size {
+                return;
+            }
+
+            unsafe {
+                let _: () = msg_send![super(this, class!(NSView)), setFrameSize: size];
+            }
+
             let scale_factor = lock.scale_factor();
-            drop(lock);
-            callback(content_size, scale_factor);
-            window_state.lock().resize_callback = Some(callback);
-        };
-    })
+            let drawable_size = new_size.to_device_pixels(scale_factor);
+            lock.renderer.update_drawable_size(drawable_size);
+
+            if let Some(mut callback) = lock.resize_callback.take() {
+                let content_size = lock.content_size();
+                let scale_factor = lock.scale_factor();
+                drop(lock);
+                callback(content_size, scale_factor);
+                window_state.lock().resize_callback = Some(callback);
+            };
+        }
+    )
 }
 
 extern "C" fn display_layer(this: &AnyObject, _: Sel, _: *mut AnyObject) {
@@ -4576,10 +4615,11 @@ extern "C" fn blurred_view_init_with_frame(
     _: Sel,
     frame: NSRect,
 ) -> *mut AnyObject {
-    guarded!(std::ptr::null_mut(), {
+    // SAFETY: chains to the superclass before anything else, so the view exists even once poisoned.
+    let view: *mut AnyObject =
+        unsafe { msg_send![super(this, class!(NSVisualEffectView)), initWithFrame: frame] };
+    guarded!(view, {
         unsafe {
-            let view: *mut AnyObject =
-                msg_send![super(this, class!(NSVisualEffectView)), initWithFrame: frame];
             // A window-background material, whose tint and extra saturation
             // `blurred_view_update_layer` strips, leaving only the blur. `Selection`, used before,
             // has no `CABackdropLayer` on macOS 27, so nothing behind the window was blurred. (Setting
@@ -4594,9 +4634,12 @@ extern "C" fn blurred_view_init_with_frame(
 }
 
 extern "C" fn blurred_view_update_layer(this: &AnyObject, _: Sel) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSVisualEffectView)), updateLayer];
+    }
     guarded!((), {
         unsafe {
-            let _: () = msg_send![super(this, class!(NSVisualEffectView)), updateLayer];
             let layer: *mut AnyObject = msg_send![this, layer];
             if !layer.is_null() {
                 remove_layer_background(layer);
@@ -4662,10 +4705,12 @@ extern "C" fn add_titlebar_accessory_view_controller(
     _: Sel,
     view_controller: *mut AnyObject,
 ) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSWindow)), addTitlebarAccessoryViewController: view_controller];
+    }
     guarded!((), {
         unsafe {
-            let _: () = msg_send![super(this, class!(NSWindow)), addTitlebarAccessoryViewController: view_controller];
-
             // Hide the native tab bar and set its height to 0, since we render our own.
             let accessory_view: *mut AnyObject = msg_send![view_controller, view];
             let _: () = msg_send![accessory_view, setHidden: Bool::YES];
@@ -4677,10 +4722,12 @@ extern "C" fn add_titlebar_accessory_view_controller(
 }
 
 extern "C" fn move_tab_to_new_window(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () = msg_send![super(this, class!(NSWindow)), moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
+    }
     guarded!((), {
         unsafe {
-            let _: () = msg_send![super(this, class!(NSWindow)), moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
-
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             if let Some(mut callback) = lock.move_tab_to_new_window_callback.take() {
@@ -4693,10 +4740,13 @@ extern "C" fn move_tab_to_new_window(this: &AnyObject, _: Sel, _: *mut AnyObject
 }
 
 extern "C" fn merge_all_windows(this: &AnyObject, _: Sel, _: *mut AnyObject) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () =
+            msg_send![super(this, class!(NSWindow)), mergeAllWindows:ptr::null_mut::<AnyObject>()];
+    }
     guarded!((), {
         unsafe {
-            let _: () = msg_send![super(this, class!(NSWindow)), mergeAllWindows:ptr::null_mut::<AnyObject>()];
-
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             if let Some(mut callback) = lock.merge_all_windows_callback.take() {
@@ -4733,11 +4783,13 @@ extern "C" fn select_previous_tab(this: &AnyObject, _sel: Sel, _id: *mut AnyObje
 }
 
 extern "C" fn toggle_tab_bar(this: &AnyObject, _sel: Sel, _id: *mut AnyObject) {
+    // SAFETY: chains to the superclass before GPUI code runs, so it still happens once poisoned.
+    unsafe {
+        let _: () =
+            msg_send![super(this, class!(NSWindow)), toggleTabBar:ptr::null_mut::<AnyObject>()];
+    }
     guarded!((), {
         unsafe {
-            let _: () =
-                msg_send![super(this, class!(NSWindow)), toggleTabBar:ptr::null_mut::<AnyObject>()];
-
             let window_state = get_window_state(this);
             let mut lock = window_state.as_ref().lock();
             lock.move_traffic_light();

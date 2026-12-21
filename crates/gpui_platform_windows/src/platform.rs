@@ -556,6 +556,11 @@ impl Platform for WindowsPlatform {
         on_finish_launching();
 
         while self.inner.dispatch_next_message() {}
+        // Shutdown runs GPUI code (quit observers, window teardown that waits on
+        // foreground tasks), which a poisoned instance no longer dispatches.
+        if gpui::platform_poisoned() {
+            return;
+        }
         self.inner.shutdown();
     }
 

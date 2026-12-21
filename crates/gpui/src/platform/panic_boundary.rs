@@ -28,6 +28,15 @@ type Hook = Arc<dyn Fn(&PlatformPanic) + Send + Sync>;
 
 static POISONED: AtomicBool = AtomicBool::new(false);
 static HOOK: Mutex<Option<Hook>> = Mutex::new(None);
+static LISTENER: Mutex<Option<fn()>> = Mutex::new(None);
+
+/// Registers a platform-internal function called once, when the process is
+/// poisoned and before the host's hook. It must not run GPUI code; macOS uses
+/// it to enqueue hiding its windows.
+#[doc(hidden)]
+pub fn set_platform_poison_listener(listener: fn()) {
+    *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
+}
 
 /// Registers the function called once, with the first caught panic.
 pub fn set_platform_panic_hook(hook: impl Fn(&PlatformPanic) + Send + Sync + 'static) {
@@ -63,6 +72,10 @@ pub fn platform_panic_boundary<R>(fallback: impl FnOnce() -> R, f: impl FnOnce()
                     message: payload_message(payload.as_ref()),
                     location: None,
                 };
+                let listener = *LISTENER.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(listener) = listener {
+                    let _ = catch_unwind(listener);
+                }
                 let hook = HOOK.lock().unwrap_or_else(|e| e.into_inner()).clone();
                 if let Some(hook) = hook {
                     // A panicking hook must not escape the boundary either.
@@ -81,11 +94,14 @@ mod tests {
 
     static SERIAL: Mutex<()> = Mutex::new(());
     static CALLS: AtomicUsize = AtomicUsize::new(0);
+    static LISTENED: AtomicUsize = AtomicUsize::new(0);
     static LAST: Mutex<String> = Mutex::new(String::new());
 
     fn reset_for_test() {
         POISONED.store(false, Ordering::SeqCst);
         *HOOK.lock().unwrap() = None;
+        *LISTENER.lock().unwrap() = None;
+        LISTENED.store(0, Ordering::SeqCst);
         CALLS.store(0, Ordering::SeqCst);
         LAST.lock().unwrap().clear();
     }
@@ -136,5 +152,21 @@ mod tests {
         set_platform_panic_hook(|_| panic!("hook panic"));
         assert_eq!(platform_panic_boundary(|| 3, || panic!("boom")), 3);
         assert!(platform_poisoned());
+    }
+
+    #[test]
+    fn poison_listener_runs_once_before_the_hook() {
+        let _serial = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        reset_for_test();
+        set_platform_poison_listener(|| {
+            // The hook has not run yet.
+            assert_eq!(CALLS.load(Ordering::SeqCst), 0);
+            LISTENED.fetch_add(1, Ordering::SeqCst);
+        });
+        counting_hook();
+        platform_panic_boundary(|| (), || panic!("first"));
+        platform_panic_boundary(|| (), || panic!("second"));
+        assert_eq!(LISTENED.load(Ordering::SeqCst), 1);
+        assert_eq!(CALLS.load(Ordering::SeqCst), 1);
     }
 }
