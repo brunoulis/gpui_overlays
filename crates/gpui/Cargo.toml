@@ -245,6 +245,10 @@ name = "opacity"
 path = "examples/opacity.rs"
 
 [[example]]
+name = "overlay"
+path = "examples/overlay.rs"
+
+[[example]]
 name = "pattern"
 path = "examples/pattern.rs"
 

@@ -9,7 +9,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 | P2/P3 | c949e599 + 37e7df05 | local | - |
 | P5 | b68312d9 + b1eca1f3 | local | - |
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
-| P7 (Task 12) | este commit | local | - |
+| P7 (Task 12) | 487035cf | local | - |
+| Task 13 (ejemplo `overlay` y cierre) | este commit | local | - |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
@@ -29,3 +30,43 @@ Faltan el Metal Toolchain y `llvm-rc`, así que se usan estas rutas:
   - `cargo check -p gpui_platform_windows --target x86_64-pc-windows-msvc --no-default-features --features gpui/default,d3d11`
 
 Con `windows-manifest` activo (por defecto) el build de Windows incrusta el manifiesto y falla aquí: pending Windows QA.
+
+## Ejemplo `overlay` y verificación manual (macOS)
+Ejemplo: `crates/gpui/examples/overlay.rs` (overlay transparente de 320×120 con contador a 60 FPS y botón «Clic aquí»,
+más una ventana de control con «Bloquear», «Solo botón» y «Desbloquear»).
+
+Comando que funciona en este Mac (sin Metal Toolchain):
+`cargo run -p gpui --example overlay --features gpui_platform/runtime_shaders`
+
+Humo automático: arranca, sigue vivo a los 6 s y no escribe nada en stderr. Nada más se ha comprobado a ojo.
+
+| Comprobación | Estado |
+|--------------|--------|
+| (a) El overlay nunca roba el foco a la ventana de control ni a otra app | pendiente de verificación manual (macOS) |
+| (b) Bloqueado: el clic llega a la app de debajo (p. ej. Finder) | pendiente de verificación manual (macOS) |
+| (c) «Solo botón»: el botón recibe su clic y el resto deja pasar el clic | pendiente de verificación manual (macOS) |
+| (d) Desbloqueado: se mueve y redimensiona sin activarse | pendiente de verificación manual (macOS) |
+| (e) Se ve en todos los escritorios y sobre una app a pantalla completa | pendiente de verificación manual (macOS) |
+
+Todo lo de Windows queda pendiente de QA en Windows.
+
+## Verificación automática (2026-12-21)
+Todos con `--features gpui_platform/runtime_shaders` en macOS:
+
+- `cargo test -p gpui panic_boundary` → 5 ok; `input_region` → 12 ok; `overlay_windows_ignore_inactive_frame_interval` → 1 ok.
+- `cargo test -p gpui_platform --test native` → 18 ok, 2 ignorados; `--test lifecycle` → 4 ok.
+- `cargo test -p gpui_platform_macos --features runtime_shaders` → 42 ok + 12 ok (3 ignorados).
+- `cargo clippy -p gpui -p gpui_platform -p gpui_platform_macos -- -D warnings` → verde; también el ejemplo `overlay`.
+- `./script/release-notes check` → verde (273 notas).
+- Windows (manifest-free): `cargo check -p gpui_platform_windows --no-default-features --features gpui/default,d3d11 --target x86_64-pc-windows-msvc`,
+  `cargo check -p gpui_platform --no-default-features --target x86_64-pc-windows-msvc` y clippy de `gpui_platform_windows` con `-D warnings` → verdes.
+- **Limitación de entorno:** `cargo check --workspace --target x86_64-pc-windows-msvc --tests` no pasa en este Mac:
+  falla el build script de `alloca v0.4.0` (`malloc.h` no encontrado, compilador C de macOS sin cabeceras de MSVC) y, sin ello,
+  el build script del manifiesto necesita `llvm-rc`. No es un fallo del código; pendiente de QA en Windows.
+
+## Notas para anfitriones
+- En un proceso ajeno (p. ej. Flutter) no se llama a `set_app_identity`, porque cambia el AppUserModelID de todo el proceso.
+- `timeBeginPeriod(1)` afecta a todo el proceso mientras GPUI lo pida.
+- Sin la feature `windows-manifest`, el manifiesto del exe tiene que declarar Common Controls v6 y DPI PerMonitorV2.
+- Con `panic = "abort"`, la frontera de panic no tiene efecto.
+- En modo embebido, el anfitrión debe cerrar las ventanas de GPUI antes de soltar el `ApplicationHandle`; si no, GPUI queda envenenado al ejecutar una tarea de cierre.
