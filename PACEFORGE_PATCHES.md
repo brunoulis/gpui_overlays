@@ -84,8 +84,11 @@ Cada comando tal como se ejecutó, con su propio flag:
 - `timeBeginPeriod(1)` afecta a todo el proceso mientras GPUI lo pida.
 - Sin la feature `windows-manifest`, el manifiesto del exe tiene que declarar Common Controls v6 y DPI PerMonitorV2.
 - Con `panic = "abort"`, la frontera de panic no tiene efecto.
-- En modo embebido, el anfitrión debe cerrar las ventanas de GPUI antes de soltar el `ApplicationHandle`; si no, GPUI queda envenenado al ejecutar una tarea de cierre.
-- Desde P9, soltar el `ApplicationHandle` es seguro aunque GPUI aún tenga trabajo de cierre de ventanas en cola: las tareas de primer plano de una `App` liberada se descartan en vez de ejecutarse.
+- En modo embebido, desde P9 se puede soltar el `ApplicationHandle` aunque GPUI aún tenga trabajo de cierre de ventanas en cola:
+  las tareas de primer plano de una `App` liberada se cancelan en vez de ejecutarse. Pero, soltada la `App`, hacer `.await` o `block_on`
+  sobre un `Task` normal de esa `App` hace panic («Task polled after completion»). Dentro de una tarea de GPUI lo captura la frontera
+  de panic, pero GPUI queda envenenado para siempre; en código del anfitrión, fuera de la frontera, llega al anfitrión o aborta Flutter.
+  Para esperar una tarea que puede sobrevivir a la `App`, usar `.fallible()`, que da `None` si se canceló.
 - Las llamadas del anfitrión a GPUI (`ApplicationHandle::update`, closures en la cola principal de GCD) quedan fuera de la frontera de panic:
   un panic ahí llega al anfitrión o, a través del trampolín `extern "C"` de dispatch2, aborta Flutter. Cada llamada pasa por el
   ejecutor de primer plano de GPUI o va envuelta en `gpui::platform_panic_boundary`. Cuando `gpui::platform_poisoned()` es `true`
