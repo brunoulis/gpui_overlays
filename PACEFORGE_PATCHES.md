@@ -14,8 +14,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 | Revisión final (F1–F15) | 04cd592f | local | - |
 | P8 (`TestAppContext::set_asset_source`, para los tests de gpui-kit) | 98f4d46d | local | candidato |
 | P9 (liveness of foreground tasks after the app is released) | cdc5b764 + a04bab7a + 508f509f | local | candidato |
-| P10 (`Window::request_early_frame`: dibujo temprano tras un push) | 96b93c5a | local | candidato |
-| P11 (`OverlayOptions::presentation`: `Immediate` sin display sync) | este commit | local | candidato |
+| P10 (`Window::request_early_frame`: dibujo temprano tras un push) | 96b93c5a + 86bfd709 | local | candidato |
+| P11 (`OverlayOptions::presentation`: `Immediate` sin display sync) | c19410c5 + 78e13ffa | local | candidato |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
