@@ -302,6 +302,13 @@ impl WindowsWindowInner {
         };
         // SAFETY: Sets the extended style of the live HWND on its UI thread.
         unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, style) };
+        if !accept {
+            // A layered window without attributes or `UpdateLayeredWindow` isn't drawn, which
+            // hides a window presented through a redirection surface (without DirectComposition).
+            // Opaque alpha keeps it as it was. Removing `WS_EX_LAYERED` drops the attributes.
+            // SAFETY: The live HWND now has `WS_EX_LAYERED`, which this call requires.
+            unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA) }.log_err();
+        }
     }
 
     /// The cursor in logical client coordinates, from the window's current position and DPI.
