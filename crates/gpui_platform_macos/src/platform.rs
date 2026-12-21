@@ -203,6 +203,7 @@ pub enum MacPlatformMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum HostOwnedOperation {
     Quit,
+    Restart,
     InstallMenus,
     SetDockMenu,
     OnOpenUrls,
@@ -759,6 +760,10 @@ impl Platform for MacPlatform {
     }
 
     fn restart(&self, binary_path: Option<PathBuf>, arguments: Vec<std::ffi::OsString>) {
+        // Checked before spawning: the relauncher waits for an exit that `quit` won't cause.
+        if self.skip_host_owned(HostOwnedOperation::Restart) {
+            return;
+        }
         use std::os::unix::process::CommandExt as _;
 
         let app_pid = std::process::id().to_string();
