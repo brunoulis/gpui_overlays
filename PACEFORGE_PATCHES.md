@@ -4,7 +4,7 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 
 | Parche | Commit | Estado | Upstream |
 |--------|--------|--------|----------|
-| P0 | - | local | - |
+| P0 | este commit | local | - |
 | P1 | - | local | - |
 | P2/P3 | - | local | - |
 | P5 | - | local | - |
@@ -18,3 +18,13 @@ Medida sobre la base sin parches (a923622d), 2026-12-21:
 - Windows: `cargo check -p gpui_platform -p gpui_platform_windows --target x86_64-pc-windows-msvc` → **falla de base** (entorno):
   `crates/gpui_platform_windows/build.rs:15` panic `NotAttempted("llvm-rc")`; falta `llvm-rc` en esta máquina.
   Pendiente: instalar llvm (`llvm-rc`) para poder comprobar el target; hasta entonces, «pending Windows QA».
+
+## Cómo comprobar en este Mac
+Faltan el Metal Toolchain y `llvm-rc`, así que se usan estas rutas:
+
+- macOS: `cargo check -p gpui_platform --features runtime_shaders`
+- Windows sin manifiesto (no necesita `llvm-rc`):
+  - `cargo check -p gpui_platform --target x86_64-pc-windows-msvc --no-default-features`
+  - `cargo check -p gpui_platform_windows --target x86_64-pc-windows-msvc --no-default-features --features gpui/default,d3d11`
+
+Con `windows-manifest` activo (por defecto) el build de Windows incrusta el manifiesto y falla aquí: pending Windows QA.
