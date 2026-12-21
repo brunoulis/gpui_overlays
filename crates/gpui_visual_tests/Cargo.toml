@@ -43,7 +43,7 @@ required-features = ["test-support"]
 [dependencies]
 anyhow.workspace = true
 gpui = { workspace = true, optional = true }
-gpui_platform = { workspace = true, optional = true, features = ["headless-renderer", "text-system"] }
+gpui_platform = { workspace = true, optional = true, features = ["headless-renderer", "text-system", "windows-manifest"] }
 image = { workspace = true, features = ["png"] }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true
