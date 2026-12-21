@@ -14,7 +14,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 | Revisión final (F1–F15) | 04cd592f | local | - |
 | P8 (`TestAppContext::set_asset_source`, para los tests de gpui-kit) | 98f4d46d | local | candidato |
 | P9 (liveness of foreground tasks after the app is released) | cdc5b764 + a04bab7a + 508f509f | local | candidato |
-| P10 (`Window::request_early_frame`: dibujo temprano tras un push) | este commit | local | candidato |
+| P10 (`Window::request_early_frame`: dibujo temprano tras un push) | 96b93c5a | local | candidato |
+| P11 (`OverlayOptions::presentation`: `Immediate` sin display sync) | este commit | local | candidato |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
@@ -100,12 +101,15 @@ Cada comando tal como se ejecutó, con su propio flag:
 - El gancho de `set_platform_panic_hook` corre en el hilo que hizo panic (cualquiera, quizá dentro de un callback del SO) y no debe llamar a GPUI.
 - Windows, tras envenenar: `run` oculta las ventanas del hilo y vuelve. Al soltar la `App`, los `Drop` del usuario corren sin frontera
   en el hilo del anfitrión; un panic ahí llega al anfitrión (se puede capturar) y un doble panic aborta.
-- Tras empujar datos a una vista (y notificarla), llamar a `window.request_early_frame()`. Con animación continua
+- Tras empujar datos a una vista (y notificarla), llamar a `window.request_early_frame()`. Para overlays que se repintan con datos,
+  abrirlos con `OverlayPresentation::Immediate`. Las dos cosas van juntas: cada una por separado apenas gana. Con animación continua
   (`request_animation_frame` en cada frame) no sirve de nada: la ventana ya presenta en cada tick y el dibujo temprano no adelanta nada.
 
-## Latencia de overlays (P10)
+## Latencia de overlays (P10, P11)
 Medido en el lab (macOS, ProMotion 120 Hz, 1 overlay transparente, 60 pushes/s, build profile): pintar sin animación continua
-deja push→pantalla en 28,9 / 32,3 / 33,2 ms (p50 / p90 / p99); dibujar justo tras el push baja a 22,1 / 25,5 / 27,0 ms.
+deja push→pantalla en 28,9 / 32,3 / 33,2 ms (p50 / p90 / p99); dibujar justo tras el push baja a 22,1 / 25,5 / 27,0 ms,
+y sumarle `displaySyncEnabled = false` a 9,1 / 22,4 / 31 ms (dos tercios entre 2 y 12 ms). Sin dibujo temprano, quitar el display sync
+no gana nada (24,0 / 27,8 / 30,6 ms): un commit en el tick tarda unos 19 ms en verse; uno a mitad de intervalo, unos 8 ms.
 
 - `Window::request_early_frame` entrega el frame pendiente en cuanto vuelve la actualización en curso, sin esperar al refresco.
   Sin demanda de frame no hace nada; si la ventana ya presentó en este intervalo, el frame llega en el siguiente refresco.
@@ -114,6 +118,9 @@ deja push→pantalla en 28,9 / 32,3 / 33,2 ms (p50 / p90 / p99); dibujar justo t
 - Windows: tarea de primer plano que pinta con `RedrawWindow(RDW_UPDATENOW)` por `WM_PAINT` y `DrawCoordinator`; el worker de vsync
   limpia `presented` en cada pasada, así que hay como mucho un present temprano por intervalo. Compila aquí; pendiente de QA en Windows.
 - Linux (x11, wayland, headless), web e iOS: siguiente frame, con el motivo en un comentario. Sin compilar aquí (faltan los targets).
+- P11: `OverlayPresentation::Immediate` pone `displaySyncEnabled = false` en la `CAMetalLayer` del overlay (macOS). En Windows ya se
+  presenta con `Present(0, …)` para todas las ventanas, así que `Synced` e `Immediate` se comportan igual (documentado; sin cambio).
+  Linux, la web e iOS rechazan los overlays, así que no tienen nada que decidir. Por defecto, `Synced`: igual que antes.
 
 ## Notas de rebase
 - P5 en macOS no tiene un punto de entrada común: ≈100 métodos de AppKit van envueltos a mano con `guarded!`.

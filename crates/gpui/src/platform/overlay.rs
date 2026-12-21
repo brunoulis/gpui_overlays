@@ -11,6 +11,25 @@ pub struct OverlayOptions {
     /// Whether the window appears in the taskbar. Only Windows has a taskbar; other platforms
     /// ignore it.
     pub taskbar: TaskbarPresence,
+    /// When the overlay's frames reach the screen.
+    pub presentation: OverlayPresentation,
+}
+
+/// When an overlay's frames reach the screen.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum OverlayPresentation {
+    /// Frames reach the screen at the display's next refresh.
+    #[default]
+    Synced,
+    /// Frames reach the screen as soon as the compositor can show them, without
+    /// waiting for the display's refresh. Use it for overlays that redraw when
+    /// data arrives, together with
+    /// [`Window::request_early_frame`](crate::Window::request_early_frame). It
+    /// doesn't lower the latency of an overlay that animates every frame.
+    ///
+    /// On macOS this turns off the Metal layer's display sync. Windows presents
+    /// every window this way, so both presentations behave alike there.
+    Immediate,
 }
 
 /// Whether an overlay window appears in the Windows taskbar.

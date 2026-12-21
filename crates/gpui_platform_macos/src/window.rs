@@ -1095,6 +1095,21 @@ impl MacWindow {
         let bounds = window_bounds.get_bounds();
         autoreleasepool(|_| unsafe {
             let renderer = renderer::new_renderer(renderer_context, false, use_display_p3)?;
+            if let WindowKind::Overlay(gpui::overlay::OverlayOptions {
+                taskbar: _,
+                presentation,
+            }) = kind
+            {
+                let display_sync = match presentation {
+                    gpui::overlay::OverlayPresentation::Synced => true,
+                    // WindowServer then shows a frame at its next composite, not the next vsync.
+                    gpui::overlay::OverlayPresentation::Immediate => false,
+                };
+                renderer
+                    .layer()
+                    .expect("window renderer has a layer")
+                    .setDisplaySyncEnabled(display_sync);
+            }
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {
                 let () = msg_send![class!(NSWindow), setAllowsAutomaticWindowTabbing: Bool::YES];

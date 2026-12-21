@@ -10,7 +10,11 @@ use web_time::Instant;
 use gpui::{
     App, Bounds, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge,
     SharedString, Window, WindowBackgroundAppearance, WindowBounds, WindowHandle, WindowKind,
-    WindowOptions, div, overlay::OverlayOptions, point, prelude::*, px, rgb, rgba, size,
+    WindowOptions, div,
+    overlay::{OverlayOptions, OverlayPresentation, TaskbarPresence},
+    point,
+    prelude::*,
+    px, rgb, rgba, size,
 };
 use gpui_platform::application;
 
@@ -199,7 +203,12 @@ fn run_example() {
                     OVERLAY_SIZE,
                 ))),
                 titlebar: None,
-                kind: WindowKind::Overlay(OverlayOptions::default()),
+                kind: WindowKind::Overlay(OverlayOptions {
+                    taskbar: TaskbarPresence::Grouped,
+                    // The counter animates every frame, so `Immediate` wouldn't
+                    // lower its latency. Overlays that redraw on data use it.
+                    presentation: OverlayPresentation::Synced,
+                }),
                 window_background: WindowBackgroundAppearance::Transparent,
                 ..Default::default()
             },

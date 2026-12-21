@@ -158,6 +158,46 @@ async fn window_resize_cursors_are_distinct_from_column_and_row_cursors(cx: &mut
     );
 }
 
+#[test]
+async fn immediate_overlays_turn_off_display_sync(cx: &mut AsyncApp) {
+    use gpui::{
+        WindowKind,
+        overlay::{OverlayOptions, OverlayPresentation, TaskbarPresence},
+    };
+
+    for (presentation, display_sync) in [
+        (OverlayPresentation::Synced, true),
+        (OverlayPresentation::Immediate, false),
+    ] {
+        let options = WindowOptions {
+            kind: WindowKind::Overlay(OverlayOptions {
+                taskbar: TaskbarPresence::Grouped,
+                presentation,
+            }),
+            ..crate::desktop::window_options()
+        };
+        let handle = cx
+            .open_window(options, |_, cx| cx.new(|_| EmptyView))
+            .await
+            .unwrap();
+        let enabled = handle
+            .update(cx, |_, window, _| {
+                let view = native_view(window);
+                // SAFETY: GPUI backs its view with a `CAMetalLayer`, on the main thread.
+                unsafe {
+                    let layer: *mut objc2::runtime::AnyObject = msg_send![&*view, layer];
+                    let enabled: bool = msg_send![layer, displaySyncEnabled];
+                    enabled
+                }
+            })
+            .unwrap();
+        assert_eq!(enabled, display_sync, "{presentation:?}");
+        handle
+            .update(cx, |_, window, _| window.remove_window())
+            .unwrap();
+    }
+}
+
 async fn open_window(show: bool, cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     let options = WindowOptions {
         show,

@@ -2583,7 +2583,12 @@ fn visible_frame_rect(hwnd: HWND) -> Result<RECT> {
 
 /// Overlays stay on top and are never activated, whether clicked or shown.
 fn overlay_styles(options: OverlayOptions, is_resizable: bool) -> (WINDOW_EX_STYLE, WINDOW_STYLE) {
-    let OverlayOptions { taskbar } = options;
+    // Every window presents with sync interval 0, which DWM shows at its next
+    // composition, so both presentations already behave as `Immediate`.
+    let OverlayOptions {
+        taskbar,
+        presentation: _,
+    } = options;
     let taskbar = match taskbar {
         TaskbarPresence::Grouped => WS_EX_APPWINDOW,
         TaskbarPresence::Hidden => WS_EX_TOOLWINDOW,
@@ -2726,7 +2731,7 @@ mod tests {
     #[test]
     fn overlay_styles_never_activate() {
         use super::overlay_styles;
-        use gpui::overlay::{OverlayOptions, TaskbarPresence};
+        use gpui::overlay::{OverlayOptions, OverlayPresentation, TaskbarPresence};
         use windows::Win32::UI::WindowsAndMessaging::{
             WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
             WS_EX_TOPMOST, WS_POPUP, WS_THICKFRAME,
@@ -2735,6 +2740,7 @@ mod tests {
         let (ex, st) = overlay_styles(
             OverlayOptions {
                 taskbar: TaskbarPresence::Grouped,
+                presentation: OverlayPresentation::Synced,
             },
             true,
         );
@@ -2746,6 +2752,7 @@ mod tests {
         let (ex, st) = overlay_styles(
             OverlayOptions {
                 taskbar: TaskbarPresence::Hidden,
+                presentation: OverlayPresentation::Immediate,
             },
             false,
         );
