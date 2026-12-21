@@ -276,7 +276,7 @@ pub use platform::{
 #[doc(hidden)]
 pub use platform::{
     AtlasBackend, AtlasInvalidationFlag, AtlasState, AtlasTextureList, HeadlessAtlasBackend,
-    PlatformDispatcher, TasksIncluded,
+    InputRegionTracker, PlatformDispatcher, TasksIncluded, cursor_to_window,
 };
 #[cfg(feature = "bench-support")]
 pub use platform::{GpuStats, GpuStatsUnsupported};

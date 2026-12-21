@@ -72,6 +72,7 @@ pub(super) struct TestWindowState {
     decorations: Decorations,
     external_drag_files: Vec<(PathBuf, bool)>,
     start_external_drag_result: bool,
+    input_region: Option<Vec<Bounds<Pixels>>>,
 }
 
 /// A simulated window. Only the original platform window owns the registration;
@@ -221,6 +222,7 @@ impl TestWindow {
             decorations: Decorations::default(),
             external_drag_files: Vec::new(),
             start_external_drag_result: false,
+            input_region: None,
         };
         Self(Rc::new(Mutex::new(state)), Some(registration))
     }
@@ -507,6 +509,12 @@ impl TestWindow {
         area
     }
 
+    /// The region passed to the latest `set_input_region` call.
+    #[cfg(any(test, feature = "test-support"))]
+    pub fn input_region(&self) -> Option<Vec<Bounds<Pixels>>> {
+        self.0.lock().input_region.clone()
+    }
+
     #[cfg(test)]
     pub(crate) fn external_drag_files(&self) -> Vec<(PathBuf, bool)> {
         self.0.lock().external_drag_files.clone()
@@ -741,6 +749,10 @@ impl PlatformWindow for TestWindow {
     }
 
     fn set_app_id(&mut self, _app_id: &str) {}
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.0.lock().input_region = region.map(<[_]>::to_vec);
+    }
 
     fn set_background_appearance(&self, _background: WindowBackgroundAppearance) {}
 

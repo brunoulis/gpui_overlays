@@ -1,6 +1,9 @@
 use crate::{desktop::window_options, test, transition::open_with_options};
 use futures::channel::oneshot;
-use gpui::{AsyncApp, EmptyView, WindowHandle, WindowKind, WindowOptions, overlay::OverlayOptions};
+use gpui::{
+    AsyncApp, Bounds, EmptyView, Pixels, WindowHandle, WindowKind, WindowOptions,
+    overlay::OverlayOptions, point, px, size,
+};
 
 fn overlay_options() -> WindowOptions {
     WindowOptions {
@@ -118,4 +121,42 @@ async fn overlay_renders_without_focus(cx: &mut AsyncApp) {
             "the overlay was active in frame {frame}"
         );
     }
+}
+
+fn partial_region() -> Bounds<Pixels> {
+    Bounds::new(point(px(10.), px(10.)), size(px(20.), px(20.)))
+}
+
+#[test]
+async fn input_region_round_trips_on_overlay(cx: &mut AsyncApp) {
+    let overlay = open_with_options(overlay_options(), cx).await;
+    for region in [Some(&[][..]), Some(&[partial_region()][..]), None] {
+        overlay
+            .update(cx, |_, window, _| window.set_input_region(region))
+            .unwrap();
+        next_frame(overlay, cx).await;
+    }
+}
+
+#[test]
+async fn closing_overlay_with_partial_region(cx: &mut AsyncApp) {
+    let other = open_with_options(overlay_options(), cx).await;
+    let overlay = open_with_options(overlay_options(), cx).await;
+    overlay
+        .update(cx, |_, window, _| {
+            window.set_input_region(Some(&[partial_region()]))
+        })
+        .unwrap();
+    next_frame(overlay, cx).await;
+    overlay
+        .update(cx, |_, window, _| window.remove_window())
+        .unwrap();
+    // Cursor tracking runs at about the frame rate, so it would tick on the closed window.
+    for _ in 0..3 {
+        next_frame(other, cx).await;
+    }
+    assert!(
+        !gpui::platform_poisoned(),
+        "a platform callback panicked after the overlay closed"
+    );
 }

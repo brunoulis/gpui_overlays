@@ -206,6 +206,9 @@ struct WindowsWindowState {
     /// The `CF_HDROP` data of a drag that `start_external_drag` accepted, waiting for
     /// `WM_GPUI_START_EXTERNAL_DRAG` to start the OS drag outside of GPUI's update.
     pending_external_drag: RefCell<Option<Owned<HGLOBAL>>>,
+    input_region: RefCell<InputRegionTracker>,
+    /// Whether the timer that reads the cursor for a partial input region is set.
+    input_region_timer: Cell<bool>,
 }
 
 pub(crate) enum Activation {
@@ -292,6 +295,8 @@ impl WindowsWindowState {
             a11y: A11yState::default(),
             mouse_position: Cell::new(Point::default()),
             pending_external_drag: RefCell::new(None),
+            input_region: RefCell::new(InputRegionTracker::new(None)),
+            input_region_timer: Cell::new(false),
         })
     }
 
@@ -1350,6 +1355,10 @@ impl PlatformWindow for WindowsWindow {
         current_capslock()
     }
 
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.inner.set_input_region(region);
+    }
+
     fn set_input_handler(&mut self, input_handler: PlatformInputHandler) {
         self.state.input_handler.set(Some(input_handler));
     }
@@ -2345,6 +2354,10 @@ unsafe extern "system" fn window_procedure(
                 // deliver nested size messages and restore the frame callback first.
                 if matches!(msg, WM_WINDOWPOSCHANGED | WM_STYLECHANGED | WM_SIZE) {
                     inner.wake_vsync_if_shown();
+                }
+                // Showing, hiding, minimizing and restoring all arrive here.
+                if msg == WM_WINDOWPOSCHANGED {
+                    inner.sync_input_region_timer();
                 }
                 result
             },

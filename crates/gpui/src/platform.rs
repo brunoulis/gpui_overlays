@@ -1,5 +1,6 @@
 mod app_menu;
 mod deprecated;
+mod input_region;
 mod keyboard;
 mod keystroke;
 mod panic_boundary;
@@ -109,6 +110,7 @@ use strum::EnumIter;
 use uuid::Uuid;
 
 pub use app_menu::*;
+pub use input_region::*;
 pub use keyboard::*;
 pub use keystroke::*;
 pub use panic_boundary::*;
@@ -1555,7 +1557,9 @@ pub trait PlatformWindow: HasWindowHandle + HasDisplayHandle {
     fn on_button_layout_changed(&self, _callback: Box<dyn FnMut()>) {}
     fn set_client_inset(&self, _inset: Pixels) {}
     fn set_app_id(&mut self, _app_id: &str) {}
-    fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+    /// See [`Window::set_input_region`](crate::Window::set_input_region). Backends that
+    /// can't restrict input implement this as an explicit no-op.
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>);
 
     /// The regions of this window currently obscured or reserved by the
     /// system. Zero on platforms without such regions.

@@ -62,6 +62,9 @@ impl HeadlessWindow {
 impl PlatformWindow for HeadlessWindow {
     fn request_decorations(&self, _decorations: gpui::WindowDecorations) {}
 
+    // Unsupported: a headless window receives no pointer input to restrict.
+    fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+
     gpui::if_x11! {
         fn map_window(&mut self) -> anyhow::Result<()> {
             Ok(())

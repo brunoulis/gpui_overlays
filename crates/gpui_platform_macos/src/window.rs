@@ -12,12 +12,12 @@ use dispatch2::DispatchQueue;
 use gpui::{
     AnyWindowHandle, BackgroundExecutor, Bounds, Capslock, CursorStyle, DisplayId,
     ExternalDragPayload, ExternalPaths, FileDropEvent, ForegroundExecutor, FrameRequestSource,
-    KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers, ModifiersChangedEvent, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, PlatformAtlas, PlatformDisplay,
-    PlatformFrameSignal, PlatformInput, PlatformInputHandler, PlatformWindow, Point, PromptButton,
-    PromptLevel, RequestFrameOptions, SharedString, Size, SystemWindowTab, WindowAppearance,
-    WindowBackgroundAppearance, WindowBounds, WindowKind, WindowParams, WindowVisibility, point,
-    px, size,
+    InputRegionTracker, KeyDownEvent, KeybindingKeystroke, Keystroke, Modifiers,
+    ModifiersChangedEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels,
+    PlatformAtlas, PlatformDisplay, PlatformFrameSignal, PlatformInput, PlatformInputHandler,
+    PlatformWindow, Point, PromptButton, PromptLevel, RequestFrameOptions, SharedString, Size,
+    SystemWindowTab, WindowAppearance, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowParams, WindowVisibility, cursor_to_window, point, px, size,
 };
 
 use core_foundation::base::{CFRelease, CFTypeRef};
@@ -756,6 +756,9 @@ struct MacWindowState {
     // The parent window if this window is a sheet (Dialog kind)
     sheet_parent: Option<*mut AnyObject>,
     native_views: native_views::NativeViews,
+    input_region: InputRegionTracker,
+    /// Reads the cursor while the input region has rectangles and the window is visible.
+    input_region_timer: Option<InputRegionTimer>,
 }
 
 impl MacWindowState {
@@ -1294,6 +1297,8 @@ impl MacWindow {
                     accesskit_adapter: None,
                     sheet_parent: None,
                     native_views: native_views::NativeViews::default(),
+                    input_region: InputRegionTracker::new(None),
+                    input_region_timer: None,
                 })
             });
             let mut window = Self(state, marker, view_link);
@@ -1606,6 +1611,114 @@ impl Drop for MacWindow {
 fn if_window_not_closed(closed: Arc<AtomicBool>, f: impl FnOnce()) {
     if !closed.load(Ordering::Acquire) {
         f();
+    }
+}
+
+/// A repeating `NSTimer` on the main run loop that reads the cursor for a partial input
+/// region. The window server routes a click to a window without asking which part of it is
+/// under the cursor, so the whole window takes or ignores mouse events as the cursor moves.
+/// Dropping it invalidates the timer.
+struct InputRegionTimer(Retained<AnyObject>);
+
+impl InputRegionTimer {
+    fn start(window_state: Weak<Mutex<MacWindowState>>) -> Self {
+        // The timer retains the block, so the block holds the window state weakly.
+        let block = RcBlock::new(move |_timer: *mut AnyObject| {
+            guarded!((), { track_input_region(&window_state) })
+        });
+        // SAFETY: Runs on the main thread, where window state lives. `NSTimer` copies the
+        // block, and the main run loop retains the timer until `invalidate` in `drop`.
+        // Common modes keep it firing during live resize and menu tracking.
+        unsafe {
+            let timer: Retained<AnyObject> = msg_send![
+                class!(NSTimer),
+                timerWithTimeInterval: 1.0f64 / 60.0,
+                repeats: Bool::YES,
+                block: &*block
+            ];
+            let _: () = msg_send![
+                &NSRunLoop::mainRunLoop(),
+                addTimer: &*timer,
+                forMode: NSRunLoopCommonModes
+            ];
+            Self(timer)
+        }
+    }
+}
+
+impl Drop for InputRegionTimer {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` is the `NSTimer` installed on the main run loop in `start`, and
+        // window state, which owns it, is dropped on the main thread.
+        unsafe {
+            let _: () = msg_send![&*self.0, invalidate];
+        }
+    }
+}
+
+fn track_input_region(window_state: &Weak<Mutex<MacWindowState>>) {
+    let window_state = window_state.upgrade();
+    debug_assert!(
+        window_state.is_some(),
+        "input region timer outlived its window"
+    );
+    let Some(window_state) = window_state else {
+        return;
+    };
+    // AppKit can fire the timer in a nested run loop while the state is locked.
+    let Some(lock) = window_state.try_lock() else {
+        return;
+    };
+    debug_assert!(
+        !lock.closed.load(Ordering::Acquire),
+        "input region timer fired after its window closed"
+    );
+    drop(lock);
+    apply_input_region(&window_state);
+}
+
+/// Tells the window to take or ignore mouse events, from the cursor and the input region.
+fn apply_input_region(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    let window = lock.native_window();
+    let content = window.contentRectForFrameRect(window.frame());
+    // SAFETY: Class methods of `NSEvent` that read global mouse state on the main thread.
+    let (mouse, buttons): (NSPoint, NSUInteger) = unsafe {
+        (
+            msg_send![class!(NSEvent), mouseLocation],
+            msg_send![class!(NSEvent), pressedMouseButtons],
+        )
+    };
+    // AppKit's y grows upward. Negating it puts the content's top-left corner at the origin.
+    // AppKit points are already logical, so the scale is 1.
+    let cursor = cursor_to_window(
+        point(mouse.x, -mouse.y),
+        point(content.origin.x, -(content.origin.y + content.size.height)),
+        1.0,
+    );
+    let native_window = lock.native_window;
+    let change = lock.input_region.update(Some(cursor), buttons != 0);
+    drop(lock);
+    if let Some(accept) = change {
+        // SAFETY: `native_window` is the live window whose state this is, on the main thread.
+        unsafe {
+            let _: () = msg_send![native_window, setIgnoresMouseEvents: (!accept).to_objc()];
+        }
+    }
+}
+
+/// Tracks the cursor while the input region has rectangles and the window is visible.
+fn sync_input_region_timer(window_state: &Rc<Mutex<MacWindowState>>) {
+    let mut lock = window_state.lock();
+    let wanted = lock.input_region.needs_tracking()
+        && !lock.closed.load(Ordering::Acquire)
+        && lock
+            .native_window()
+            .occlusionState()
+            .contains(NSWindowOcclusionState::Visible);
+    if wanted != lock.input_region_timer.is_some() {
+        lock.input_region_timer =
+            wanted.then(|| InputRegionTimer::start(Rc::downgrade(window_state)));
     }
 }
 
@@ -1941,6 +2054,12 @@ impl PlatformWindow for MacWindow {
         let screen: *mut AnyObject = unsafe { msg_send![self.0.lock().native_window, screen] };
         let display_id = display_id_for_screen(screen)?;
         Some(Rc::new(MacDisplay(display_id)))
+    }
+
+    fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.0.lock().input_region.set_region(region);
+        apply_input_region(&self.0);
+        sync_input_region_timer(&self.0);
     }
 
     fn mouse_position(&self) -> Point<Pixels> {
@@ -3677,6 +3796,7 @@ extern "C" fn window_did_change_occlusion_state(this: &AnyObject, _: Sel, _: *mu
             lock.stop_display_link();
         }
         drop(lock);
+        sync_input_region_timer(&window_state);
         // The only visibility source: AppKit posts this for covering, minimizing,
         // hiding, Space switches, and display sleep alike.
         report_visibility(&window_state);
@@ -3969,6 +4089,8 @@ extern "C" fn close_window(this: &AnyObject, _: Sel) {
                     let window_state = get_window_state(this);
                     let mut lock = window_state.as_ref().lock();
                     let was_closed = lock.closed.swap(true, Ordering::AcqRel);
+                    // No cursor tracking may touch the window once it is closed.
+                    lock.input_region_timer = None;
                     (
                         (!was_closed).then_some(lock.native_view),
                         lock.close_callback.take(),

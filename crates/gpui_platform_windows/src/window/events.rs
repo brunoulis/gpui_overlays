@@ -26,14 +26,15 @@ use crate::messages::{
     WM_GPUI_FORCE_UPDATE_WINDOW, WM_GPUI_KEYBOARD_LAYOUT_CHANGED, WM_GPUI_PRESENTABILITY_CHANGED,
     WM_GPUI_SHOW_WINDOW_MENU, WM_GPUI_START_EXTERNAL_DRAG, WM_GPUI_START_WINDOW_DRAG,
 };
-use crate::util::{HiLoWord, logical_point};
+use crate::util::{HiLoWord, get_window_long, logical_point, set_window_long};
 use crate::window::{
     CaptionButton, CaptionButtonPress, WindowsWindowInner, WindowsWindowState,
-    is_window_presentable, start_file_drag,
+    is_shown_and_not_minimized, is_window_presentable, start_file_drag,
 };
 use gpui::*;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
+const INPUT_REGION_TIMER_ID: usize = 2;
 
 fn should_suppress_syschar(wparam: WPARAM, is_iconic: bool) -> bool {
     let ch = wparam.0;
@@ -94,6 +95,7 @@ impl WindowsWindowInner {
             WM_PAINT => self.handle_paint_msg(handle),
             WM_CLOSE => self.handle_close_msg(),
             WM_DESTROY => self.handle_destroy_msg(),
+            WM_NCDESTROY => self.handle_nc_destroy_msg(handle),
             WM_MOUSEMOVE => self.handle_mouse_move_msg(handle, lparam, wparam),
             WM_MOUSELEAVE | WM_NCMOUSELEAVE => self.handle_mouse_leave_msg(handle),
             WM_NCMOUSEMOVE => self.handle_nc_mouse_move_msg(handle, lparam),
@@ -257,9 +259,92 @@ impl WindowsWindowInner {
                 platform.drain_during_resize();
             }
             self.handle_paint_msg(handle)
+        } else if wparam.0 == INPUT_REGION_TIMER_ID {
+            self.apply_input_region();
+            Some(0)
         } else {
             None
         }
+    }
+
+    fn handle_nc_destroy_msg(&self, handle: HWND) -> Option<isize> {
+        if self.state.input_region_timer.take() {
+            // SAFETY: The HWND is still valid during WM_NCDESTROY.
+            unsafe { KillTimer(Some(handle), INPUT_REGION_TIMER_ID) }.log_err();
+        }
+        None
+    }
+
+    pub(super) fn set_input_region(&self, region: Option<&[Bounds<Pixels>]>) {
+        self.state.input_region.borrow_mut().set_region(region);
+        self.apply_input_region();
+        self.sync_input_region_timer();
+    }
+
+    /// `HTTRANSPARENT` only passes a click to windows of the same thread, so a partial region
+    /// is made by reading the cursor and letting the whole window take or pass input.
+    fn apply_input_region(&self) {
+        let buttons = [VK_LBUTTON, VK_RBUTTON, VK_MBUTTON]
+            .into_iter()
+            // SAFETY: Reads the global key state; the high bit means the button is down.
+            .any(|button| unsafe { GetAsyncKeyState(button.0.into()) } < 0);
+        let cursor = self.cursor_in_window();
+        let Some(accept) = self.state.input_region.borrow_mut().update(cursor, buttons) else {
+            return;
+        };
+        let pass_through = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
+        // Keep the other extended styles, such as an overlay's `WS_EX_NOACTIVATE`.
+        let style = get_window_long(self.hwnd, GWL_EXSTYLE);
+        let style = if accept {
+            style & !pass_through
+        } else {
+            style | pass_through
+        };
+        // SAFETY: Sets the extended style of the live HWND on its UI thread.
+        unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, style) };
+    }
+
+    /// The cursor in logical client coordinates, from the window's current position and DPI.
+    fn cursor_in_window(&self) -> Option<Point<Pixels>> {
+        let mut cursor = POINT::default();
+        let mut origin = POINT::default();
+        // SAFETY: Both calls write to local points; the HWND is live on its UI thread.
+        unsafe {
+            GetCursorPos(&mut cursor).ok()?;
+            ClientToScreen(self.hwnd, &mut origin).ok().ok()?;
+        }
+        Some(cursor_to_window(
+            point(cursor.x.into(), cursor.y.into()),
+            point(origin.x.into(), origin.y.into()),
+            self.state.scale_factor.get(),
+        ))
+    }
+
+    /// Reads the cursor while the input region has rectangles and the window is shown.
+    pub(super) fn sync_input_region_timer(&self) {
+        let wanted = !self.destroyed.get()
+            && self.state.input_region.borrow().needs_tracking()
+            && is_shown_and_not_minimized(self.hwnd);
+        if wanted == self.state.input_region_timer.get() {
+            return;
+        }
+        let set = if wanted {
+            // shortcut: WM_TIMER has ~15.6 ms resolution; move to the vsync worker if switching latency matters on Windows QA.
+            // SAFETY: Sets a timer on the live HWND from its UI thread.
+            let id = unsafe { SetTimer(Some(self.hwnd), INPUT_REGION_TIMER_ID, 16, None) };
+            if id == 0 {
+                log::error!(
+                    "unable to create input region timer: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+            id != 0
+        } else {
+            // SAFETY: Kills this window's timer from its UI thread.
+            unsafe { KillTimer(Some(self.hwnd), INPUT_REGION_TIMER_ID) }.log_err();
+            false
+        };
+        self.state.input_region_timer.set(set);
     }
 
     fn handle_paint_msg(&self, handle: HWND) -> Option<isize> {
@@ -1069,6 +1154,11 @@ impl WindowsWindowInner {
     }
 
     fn hit_test(&self, handle: HWND, screen: POINT) -> Option<isize> {
+        // Set by the input region while the cursor is outside it.
+        if WINDOW_EX_STYLE(get_window_long(handle, GWL_EXSTYLE) as u32).contains(WS_EX_TRANSPARENT)
+        {
+            return Some(HTTRANSPARENT as isize);
+        }
         if self.state.is_fullscreen() {
             return None;
         }

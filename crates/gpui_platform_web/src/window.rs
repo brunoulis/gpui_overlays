@@ -1060,4 +1060,7 @@ impl PlatformWindow for WebWindow {
     }
 
     fn set_client_inset(&self, _inset: Pixels) {}
+
+    // Unsupported: a canvas can't pass pointer events to content outside the page.
+    fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
 }

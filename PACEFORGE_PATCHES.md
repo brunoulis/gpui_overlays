@@ -5,8 +5,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 | Parche | Commit | Estado | Upstream |
 |--------|--------|--------|----------|
 | P0 | c2f6e191 + 1a31d823 | local | - |
-| P1 | este commit | local | - |
-| P2/P3 | - | local | - |
+| P1 | d26ab730 + 95b09aa6 | local | - |
+| P2/P3 | este commit | local | - |
 | P5 | b68312d9 + b1eca1f3 | local | - |
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
 

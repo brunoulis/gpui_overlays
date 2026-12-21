@@ -1020,6 +1020,10 @@ impl PlatformWindow for IosWindow {
         // iOS handles IME positioning automatically
     }
 
+    // Unsupported: an iOS app's window fills its scene, with nothing of its own beneath
+    // it to pass touches to.
+    fn set_input_region(&self, _region: Option<&[Bounds<Pixels>]>) {}
+
     fn insets(&self) -> WindowInsets {
         self.current_insets()
     }

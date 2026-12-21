@@ -2845,8 +2845,14 @@ impl Window {
     }
 
     /// Sets the window's input region, the area that receives pointer
-    /// and touch input. Events outside it pass through to whatever is below the window.
-    /// Supported on Wayland and X11 with the SHAPE input extension.
+    /// and touch input. Events outside it pass through to whatever is below the window,
+    /// including other applications. Supported on Windows, macOS, Wayland and X11 with
+    /// the SHAPE input extension.
+    ///
+    /// On Windows and macOS, while the region has rectangles, GPUI reads the cursor at
+    /// about 60 Hz and lets the whole window take or pass input, so a click within a frame
+    /// of the cursor crossing a rectangle's edge can go to the wrong window. A button
+    /// pressed inside the region keeps input in the window until it is released.
     ///
     /// - `Some(rects)` restricts input to the union of `rects`, in window coordinates.
     /// - `Some(&[])` is an empty region, so the window receives no pointer or touch input.
@@ -13344,6 +13350,16 @@ mod tests {
             cx.update(|window, _| window.rendered_frame.scene.quads.len()),
             1
         );
+    }
+
+    #[gpui::test]
+    fn input_region_reaches_the_platform_window(cx: &mut TestAppContext) {
+        let (_, cx) = cx.add_window_view(|_, _| crate::EmptyView);
+        let rect = Bounds::new(point(px(10.), px(10.)), size(px(20.), px(20.)));
+        for region in [Some(vec![rect]), Some(Vec::new()), None] {
+            cx.update(|window, _| window.set_input_region(region.as_deref()));
+            assert_eq!(cx.platform_window().input_region(), region);
+        }
     }
 }
 
