@@ -654,6 +654,10 @@ impl WindowsWindowInner {
     }
 
     fn toggle_maximize(&self) {
+        if self.never_activates() {
+            // Win32 maximizes only by activating, so an overlay isn't zoomed.
+            return;
+        }
         let command = if self.state.is_maximized() {
             SW_NORMAL
         } else {
@@ -734,6 +738,15 @@ impl WindowsWindowInner {
         WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32).contains(WS_EX_NOACTIVATE)
     }
 
+    /// `SW_MINIMIZE` activates the next window, which an overlay must leave alone.
+    fn minimize_command(&self) -> SHOW_WINDOW_CMD {
+        if self.never_activates() {
+            SW_SHOWMINNOACTIVE
+        } else {
+            SW_MINIMIZE
+        }
+    }
+
     fn can_activate(&self) -> bool {
         // SAFETY: Both queries inspect the registered HWND on the UI thread.
         self.is_registered()
@@ -751,6 +764,26 @@ impl WindowsWindowInner {
                 match activation {
                     Activation::Window => this.show_initially(),
                     Activation::Application => {}
+                }
+                if this.is_registered() && this.never_activates() {
+                    // Restore and raise an overlay without taking focus.
+                    // SAFETY: The overlay is registered on this UI thread.
+                    unsafe {
+                        if IsIconic(this.hwnd).as_bool() {
+                            ShowWindowAsync(this.hwnd, SW_SHOWNOACTIVATE).ok().log_err();
+                        }
+                        SetWindowPos(
+                            this.hwnd,
+                            Some(HWND_TOPMOST),
+                            0,
+                            0,
+                            0,
+                            0,
+                            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                        )
+                        .log_err();
+                    }
+                    return;
                 }
                 if !this.can_activate() {
                     return;
@@ -847,21 +880,19 @@ impl WindowResources {
         self.registry.register(&this)?;
         this.wake_vsync_if_shown();
 
-        let focus = match params.kind {
+        // A hidden window that `activate_window` shows later is activated, unless
+        // it is an overlay.
+        let activates = match params.kind {
             WindowKind::Overlay(_) => false,
             WindowKind::Normal
             | WindowKind::PopUp
             | WindowKind::AnchoredPopup(_)
             | WindowKind::Floating
-            | WindowKind::Dialog => params.focus,
+            | WindowKind::Dialog => params.focus || !params.show,
         };
         // Both show the window in the state it was created in, while
         // `SW_SHOWNOACTIVATE` would restore a maximized window.
-        let show = if params.show && !focus {
-            SW_SHOWNA
-        } else {
-            SW_SHOW
-        };
+        let show = if activates { SW_SHOW } else { SW_SHOWNA };
         this.state.pending_show.set(Some(show));
 
         if params.show {
@@ -1424,11 +1455,12 @@ impl PlatformWindow for WindowsWindow {
             return;
         }
         let hwnd = self.inner.hwnd;
+        let command = self.inner.minimize_command();
         self.inner
             .resources
             .executor
             .spawn(async move {
-                unsafe { ShowWindowAsync(hwnd, SW_MINIMIZE).ok().log_err() };
+                unsafe { ShowWindowAsync(hwnd, command).ok().log_err() };
             })
             .detach();
     }
@@ -1437,9 +1469,10 @@ impl PlatformWindow for WindowsWindow {
         // SAFETY: The window is live and belongs to this UI thread.
         if unsafe { IsWindowVisible(self.inner.hwnd) }.as_bool() {
             self.inner.toggle_maximize();
-        } else if self.state.pending_show.get().is_some() {
+        } else if self.state.pending_show.get().is_some() && !self.inner.never_activates() {
             // Windows can't maximize a hidden window without showing it,
-            // so maximize it when it is first shown.
+            // so maximize it when it is first shown. That activates it, so an
+            // overlay isn't zoomed.
             self.state.pending_show.set(Some(SW_SHOWMAXIMIZED));
         }
     }

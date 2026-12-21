@@ -1209,8 +1209,9 @@ impl WindowsWindowInner {
 
         match pressed {
             CaptionButton::Minimize if self.is_minimizable => {
+                let command = self.minimize_command();
                 // SAFETY: The receiving window is still live and the command takes no pointers.
-                unsafe { ShowWindowAsync(handle, SW_MINIMIZE).ok().log_err() };
+                unsafe { ShowWindowAsync(handle, command).ok().log_err() };
             }
             CaptionButton::Maximize if self.is_resizable => {
                 self.toggle_maximize();

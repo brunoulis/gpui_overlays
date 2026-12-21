@@ -3358,8 +3358,8 @@ pub enum WindowKind {
     /// active, such as a game overlay. Showing or clicking it leaves focus where it was, even
     /// with [`WindowOptions::focus`] set.
     ///
-    /// Supported on macOS and Windows. Other platforms reject it with
-    /// [`overlay::OverlayNotSupportedError`].
+    /// Supported on macOS and Windows. Windows can't zoom an overlay, because Win32 maximizes
+    /// only by activating. Other platforms reject it with [`overlay::OverlayNotSupportedError`].
     Overlay(overlay::OverlayOptions),
 }
 

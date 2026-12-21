@@ -46,8 +46,7 @@ async fn next_frame(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> bool 
     frame.await.unwrap()
 }
 
-#[test]
-async fn overlay_never_becomes_active(cx: &mut AsyncApp) {
+async fn open_active_normal_window(cx: &mut AsyncApp) -> WindowHandle<EmptyView> {
     // A window becomes key only while its application is active.
     cx.update(|cx| cx.activate(true));
     let normal = open_with_options(
@@ -60,6 +59,18 @@ async fn overlay_never_becomes_active(cx: &mut AsyncApp) {
     )
     .await;
     wait_until_active(normal, cx).await;
+    normal
+}
+
+fn is_active(handle: WindowHandle<EmptyView>, cx: &mut AsyncApp) -> bool {
+    handle
+        .update(cx, |_, window, _| window.is_window_active())
+        .unwrap()
+}
+
+#[test]
+async fn overlay_never_becomes_active(cx: &mut AsyncApp) {
+    let normal = open_active_normal_window(cx).await;
 
     let overlay = open_with_options(overlay_options(), cx).await;
     // Showing alone never asks the overlay to take focus; an explicit request does.
@@ -70,10 +81,31 @@ async fn overlay_never_becomes_active(cx: &mut AsyncApp) {
     cx.foreground_executor().spawn(async {}).await;
     assert!(!next_frame(overlay, cx).await, "the overlay became active");
     assert!(
-        normal
-            .update(cx, |_, window, _| window.is_window_active())
-            .unwrap(),
+        is_active(normal, cx),
         "the overlay took activation from the normal window"
+    );
+}
+
+#[test]
+async fn hidden_overlay_shown_by_activation_stays_inactive(cx: &mut AsyncApp) {
+    let normal = open_active_normal_window(cx).await;
+    let overlay = open_with_options(
+        WindowOptions {
+            show: false,
+            ..overlay_options()
+        },
+        cx,
+    )
+    .await;
+    overlay
+        .update(cx, |_, window, _| window.activate_window())
+        .unwrap();
+    cx.foreground_executor().spawn(async {}).await;
+    // A frame arrives once activation has shown the overlay.
+    assert!(!next_frame(overlay, cx).await, "the overlay became active");
+    assert!(
+        is_active(normal, cx),
+        "showing the overlay took activation from the normal window"
     );
 }
 

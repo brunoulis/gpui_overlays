@@ -668,7 +668,12 @@ unsafe fn apply_simple_fullscreen_plan(
             }
             SimpleFullscreenPlan::Enter { screen_frame } => {
                 push_simple_fullscreen_presentation_options(marker);
-                let _: () = msg_send![native_window, setStyleMask: NSWindowStyleMask::Borderless];
+                let style_mask = if is_overlay(native_window) {
+                    NSWindowStyleMask::Borderless | NSWindowStyleMask::NonactivatingPanel
+                } else {
+                    NSWindowStyleMask::Borderless
+                };
+                let _: () = msg_send![native_window, setStyleMask: style_mask];
                 let _: () = msg_send![native_window, setFrame: screen_frame, display: Bool::YES];
             }
         }
@@ -676,7 +681,7 @@ unsafe fn apply_simple_fullscreen_plan(
         // Changing the style mask makes AppKit resign the window's key status and
         // first responder, so keyboard input stops reaching the editor. Re-make the
         // window key and restore the GPUI view as first responder.
-        let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        make_key_and_order_front(native_window);
         let _: Bool = msg_send![native_window, makeFirstResponder: native_view];
     }
 }
@@ -1752,7 +1757,7 @@ impl PlatformWindow for MacWindow {
                     let native_window = context as *mut AnyObject;
                     let _: () =
                         msg_send![native_window, moveTabToNewWindow:ptr::null_mut::<AnyObject>()];
-                    let _: () = msg_send![native_window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+                    make_key_and_order_front(native_window);
                 }
             })
         }
@@ -2056,7 +2061,10 @@ impl PlatformWindow for MacWindow {
                         let view = unsafe { &*view.cast::<NSView>() };
                         view.setNeedsDisplay(true);
                     }
-                    window.makeKeyAndOrderFront(None);
+                    // SAFETY: The window is open, and this task runs on the main thread.
+                    unsafe {
+                        make_key_and_order_front(window as *const NSWindow as *mut AnyObject)
+                    };
                 }
             })
             .detach();
@@ -2924,7 +2932,23 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
     unsafe {
         msg_send![window, isKindOfClass: WINDOW_CLASS]
             || msg_send![window, isKindOfClass: PANEL_CLASS]
-            || msg_send![window, isKindOfClass: OVERLAY_PANEL_CLASS]
+            || is_overlay(window)
+    }
+}
+
+unsafe fn is_overlay(window: *mut AnyObject) -> bool {
+    unsafe { msg_send![window, isKindOfClass: OVERLAY_PANEL_CLASS] }
+}
+
+/// Overlays are never made key. `orderFrontRegardless` raises them even while the
+/// app is inactive, as an overlay over another app's window usually is.
+unsafe fn make_key_and_order_front(window: *mut AnyObject) {
+    unsafe {
+        if is_overlay(window) {
+            let _: () = msg_send![window, orderFrontRegardless];
+        } else {
+            let _: () = msg_send![window, makeKeyAndOrderFront: ptr::null_mut::<AnyObject>()];
+        }
     }
 }
 
@@ -4888,6 +4912,25 @@ fn ns_rect_from_bounds(bounds: Bounds<Pixels>, screen_frame: NSRect) -> NSRect {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overlay_panels_never_become_key_or_main() {
+        let receiver = objc2::runtime::NSObject::new();
+        for selector in [sel!(canBecomeKeyWindow), sel!(canBecomeMainWindow)] {
+            // SAFETY: `build_classes` registered the class at load. Both methods are
+            // `extern "C" fn(&AnyObject, Sel) -> Bool` and ignore their receiver.
+            let answer = unsafe {
+                let class = &*OVERLAY_PANEL_CLASS;
+                let method = class
+                    .instance_method(selector)
+                    .expect("method is registered");
+                let method: extern "C" fn(&AnyObject, Sel) -> Bool =
+                    std::mem::transmute(method.implementation());
+                method(&receiver, selector)
+            };
+            assert!(!answer.as_bool(), "{selector:?} answered YES");
+        }
+    }
 
     #[test]
     fn ime_key_routing_queries_option_keys_only_outside_composition() {
