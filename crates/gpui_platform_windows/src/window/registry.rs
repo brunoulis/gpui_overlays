@@ -21,7 +21,7 @@ use windows::Win32::{
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
-use crate::vsync_worker::VsyncWorker;
+use crate::vsync_worker::{ScanPacing, VsyncWorker};
 use crate::window::{WindowsWindowInner, is_cloaked, is_shown_and_not_minimized};
 use crate::wrapper::SafeHwnd;
 
@@ -211,8 +211,9 @@ impl VsyncWindows {
         worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
+        pacing: ScanPacing,
     ) -> bool {
-        self.request_frames_with(worker, signal_at, signal_source, |hwnd| {
+        self.request_frames_with(worker, signal_at, signal_source, pacing, |hwnd| {
             // SAFETY: The HWND remains registered and invalidation does not force synchronous paint.
             unsafe { RedrawWindow(Some(hwnd), None, None, RDW_INVALIDATE) }.ok()
         })
@@ -223,6 +224,7 @@ impl VsyncWindows {
         worker: &VsyncWorker,
         signal_at: Option<gpui_scheduler::Instant>,
         signal_source: FrameRequestSource,
+        pacing: ScanPacing,
         mut invalidate: impl FnMut(HWND) -> windows_core::Result<()>,
     ) -> bool {
         let windows = self.windows.read();
@@ -232,8 +234,12 @@ impl VsyncWindows {
         }
         let mut needs_vsync = false;
         for window in windows.iter() {
-            // A new vsync interval allows one more early frame.
-            window.presented.store(false, Ordering::Relaxed);
+            match pacing {
+                // A new vsync interval allows one more early frame.
+                ScanPacing::AfterVblank => window.presented.store(false, Ordering::Relaxed),
+                // A scan right after a wake can land mid-interval.
+                ScanPacing::Unpaced => {}
+            }
             let hwnd = window.handle.as_raw();
             let shown = is_shown_and_not_minimized(hwnd);
             let presentable = shown && !is_cloaked(hwnd);

@@ -886,6 +886,8 @@ impl PlatformWindow for TestWindow {
         }
     }
 
+    // Doesn't coalesce: after the first task presents, later ones find
+    // `frame_callback_pending` and do nothing.
     fn request_early_frame(&self) {
         let Some(platform) = self.0.lock().platform.upgrade() else {
             return;

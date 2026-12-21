@@ -115,8 +115,11 @@ no gana nada (24,0 / 27,8 / 30,6 ms): un commit en el tick tarda unos 19 ms en v
   Sin demanda de frame no hace nada; si la ventana ya presentó en este intervalo, el frame llega en el siguiente refresco.
 - macOS 14+ (`CADisplayLink`): tarea de primer plano, una por ventana; reutiliza `can_draw_early` del dibujo tras teclado.
   Con `CVDisplayLink` (macOS < 14) espera al siguiente tick.
-- Windows: tarea de primer plano que pinta con `RedrawWindow(RDW_UPDATENOW)` por `WM_PAINT` y `DrawCoordinator`; el worker de vsync
-  limpia `presented` en cada pasada, así que hay como mucho un present temprano por intervalo. Compila aquí; pendiente de QA en Windows.
+- Windows: tarea de primer plano que pinta con `RedrawWindow(RDW_UPDATENOW)` por `WM_PAINT` y `DrawCoordinator`. El worker de vsync
+  limpia `presented` solo en las pasadas que siguen a un vblank (`ScanPacing::AfterVblank`), no en la pasada inmediata al despertar
+  (`Unpaced`), así que hay como mucho un present temprano por intervalo. Compila aquí; pendiente de QA en Windows.
+- Las tareas tempranas corren en el ejecutor de la plataforma, no en el de la `App`, así que P9 no las cancela. Es seguro: soltada la
+  `App`, sus `update` fallan y se registran en el log, igual que un tick del display link.
 - Linux (x11, wayland, headless), web e iOS: siguiente frame, con el motivo en un comentario. Sin compilar aquí (faltan los targets).
 - P11: `OverlayPresentation::Immediate` pone `displaySyncEnabled = false` en la `CAMetalLayer` del overlay (macOS). En Windows ya se
   presenta con `Present(0, …)` para todas las ventanas, así que `Synced` e `Immediate` se comportan igual (documentado; sin cambio).

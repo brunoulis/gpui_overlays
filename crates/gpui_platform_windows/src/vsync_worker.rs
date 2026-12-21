@@ -9,6 +9,15 @@ use parking_lot::{Condvar, Mutex, WaitTimeoutResult};
 // Keep checking for device loss and missed native notifications while idle.
 const IDLE_CHECK_INTERVAL: Duration = Duration::from_millis(500);
 
+/// Whether a scan followed a vblank, which starts a new present interval.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ScanPacing {
+    /// The scan ran after `wait_for_vsync`.
+    AfterVblank,
+    /// The scan ran at once, after a wake or an idle check.
+    Unpaced,
+}
+
 #[derive(Default)]
 pub(crate) struct VsyncWorker {
     stopped: AtomicBool,
@@ -71,20 +80,22 @@ impl VsyncWorker {
         mut request_frames: impl FnMut(
             Option<gpui_scheduler::Instant>,
             gpui::FrameRequestSource,
+            ScanPacing,
         ) -> Option<bool>,
     ) {
         let mut active = false;
         while !self.is_stopped() {
-            let source = if active {
-                wait_for_vsync()
+            // The source can't tell: the sleep fallback also reports `LocalSchedule`.
+            let (source, pacing) = if active {
+                (wait_for_vsync(), ScanPacing::AfterVblank)
             } else {
-                gpui::FrameRequestSource::LocalSchedule
+                (gpui::FrameRequestSource::LocalSchedule, ScanPacing::Unpaced)
             };
             let at = gpui::PlatformFrameSignal::capture(gpui_scheduler::Instant::now);
             let Some(generation) = self.check_device(&mut check_device) else {
                 break;
             };
-            let Some(needs_vsync) = request_frames(at, source) else {
+            let Some(needs_vsync) = request_frames(at, source, pacing) else {
                 break;
             };
             active = needs_vsync;
@@ -114,9 +125,14 @@ mod tests {
         worker.run(
             || NativeCallback,
             || Ok(()),
-            |_, source| {
+            |_, source, pacing| {
                 let (expected, needs_vsync) = scans.next().unwrap();
                 assert_eq!(source, expected);
+                let expected_pacing = match expected {
+                    NativeCallback => ScanPacing::AfterVblank,
+                    LocalSchedule => ScanPacing::Unpaced,
+                };
+                assert_eq!(pacing, expected_pacing);
                 if needs_vsync == Some(false) {
                     // A restore arrived after the scan found the last window minimized.
                     worker.wake();
@@ -161,7 +177,7 @@ mod tests {
                 gpui::FrameRequestSource::NativeCallback
             },
             || Ok(()),
-            |_, _| {
+            |_, _, _| {
                 scans += 1;
                 Some(true)
             },
@@ -175,7 +191,7 @@ mod tests {
                 replacement.stop();
                 anyhow::bail!("the old device was removed")
             },
-            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
         );
         assert!(replacement.is_stopped());
     }

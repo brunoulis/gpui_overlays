@@ -169,9 +169,10 @@ struct WindowsWindowState {
     /// Set when GPUI wants a frame. The vsync worker clears it when it
     /// invalidates the window.
     frame_requested: Arc<AtomicBool>,
-    /// Set when the window presents. The vsync worker clears it on each scan,
-    /// so an early frame presents at most once per vsync interval. The flag is
-    /// advisory: a present racing a scan can count toward either interval.
+    /// Set when the window presents. The vsync worker clears it on each scan
+    /// after a vblank, not on the unpaced scan after a wake, so an early frame
+    /// presents at most once per vsync interval. The flag is advisory: a
+    /// present racing a scan can count toward either interval.
     presented: Arc<AtomicBool>,
     /// Whether an early-frame task is queued, so requests coalesce into one.
     early_frame_queued: Cell<bool>,
@@ -573,6 +574,12 @@ impl WindowsWindowInner {
         let requested = self.state.frame_requested.swap(false, Ordering::AcqRel);
         if !requested && !invalidated {
             return;
+        }
+        // Attributes the frame to this early request rather than to vsync.
+        if let Some(at) = PlatformFrameSignal::capture(gpui_scheduler::Instant::now) {
+            self.state
+                .frame_signal
+                .record(at, FrameRequestSource::LocalSchedule);
         }
         // Paints through WM_PAINT, so `draw_window` and its `DrawCoordinator`
         // handle the frame as they would a vsync's.
@@ -1606,12 +1613,16 @@ impl PlatformWindow for WindowsWindow {
     }
 
     fn draw(&self, scene: &Scene) -> gpui::DrawOutcome {
-        self.state
+        if self
+            .state
             .renderer
             .borrow_mut()
             .draw(scene, self.state.background_appearance.get())
-            .log_err();
-        self.state.presented.store(true, Ordering::Relaxed);
+            .log_err()
+            .is_some()
+        {
+            self.state.presented.store(true, Ordering::Relaxed);
+        }
         // As with the display link on macOS, the window goes idle only after a
         // frame that neither presents nor asks for another. This keeps the
         // presentation GPUI sustains after high-rate input going.
@@ -2722,6 +2733,7 @@ mod tests {
     use super::{
         CaptionButton, ClickState, WindowBorderOffset, drop_files_global, system_backdrop,
     };
+    use crate::vsync_worker::ScanPacing;
     use anyhow::Context as _;
     use gpui::{Bounds, DevicePixels, FileDragPaths, MouseButton, point, px, size};
     use std::{cell::Cell, path::PathBuf, time::Duration};
@@ -2828,8 +2840,12 @@ mod tests {
                 let vsync = window.resources.registry.vsync_windows().upgrade().unwrap();
                 let worker = VsyncWorker::default();
                 anyhow::ensure!(vsync.contains(hwnd));
-                let needs_vsync =
-                    vsync.request_frames(&worker, None, FrameRequestSource::LocalSchedule);
+                let needs_vsync = vsync.request_frames(
+                    &worker,
+                    None,
+                    FrameRequestSource::LocalSchedule,
+                    ScanPacing::AfterVblank,
+                );
                 anyhow::ensure!(!needs_vsync);
                 Ok(())
             },
@@ -2938,18 +2954,41 @@ mod tests {
         use gpui::WindowBounds;
         use std::{cell::Cell, rc::Rc};
 
-        struct CountRenders(Rc<Cell<usize>>);
+        let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
+        let worker = platform.install_vsync_for_test();
+        inspect_window_on(
+            platform.clone(),
+            WindowBounds::Windowed,
+            None,
+            async move |cx, _, _| {
+                let renders = Rc::new(Cell::new(0));
+                let (handle, hwnd, vsync) = open_idle_vsync_window_with(cx, &platform, &worker, {
+                    let renders = renders.clone();
+                    move || CountRenders(renders)
+                })
+                .await?;
+                let (before, after) = push_early(handle, &renders, cx).await;
+                anyhow::ensure!(after > before, "the early frame waited for vsync");
+                let (before, after) = push_early(handle, &renders, cx).await;
+                anyhow::ensure!(after == before, "two early frames in one vsync interval");
+                anyhow::ensure!(
+                    request_frames(&vsync, &worker) && is_invalidated(hwnd),
+                    "the second frame was dropped"
+                );
+                paint(hwnd)?;
+                anyhow::ensure!(
+                    renders.get() > before,
+                    "vsync did not deliver the second frame"
+                );
+                serve_vsync_until_idle(&vsync, &worker, hwnd)
+            },
+        )?
+    }
 
-        impl gpui::Render for CountRenders {
-            fn render(
-                &mut self,
-                _: &mut gpui::Window,
-                _: &mut gpui::Context<Self>,
-            ) -> impl gpui::IntoElement {
-                self.0.set(self.0.get() + 1);
-                gpui::Empty
-            }
-        }
+    #[test]
+    fn an_unpaced_scan_does_not_start_a_new_present_interval() -> anyhow::Result<()> {
+        use gpui::WindowBounds;
+        use std::{cell::Cell, rc::Rc};
 
         let platform = Rc::new(crate::WindowsPlatform::for_window_tests()?);
         let worker = platform.install_vsync_for_test();
@@ -2964,22 +3003,17 @@ mod tests {
                     move || CountRenders(renders)
                 })
                 .await?;
-                let push = async |cx: &mut gpui::AsyncWindowContext| {
-                    let before = renders.get();
-                    handle
-                        .update(cx, |_, window, cx| {
-                            cx.notify();
-                            window.request_early_frame();
-                        })
-                        .unwrap();
-                    // The early frame was queued during the update, ahead of this task.
-                    cx.foreground_executor().spawn(async {}).await;
-                    (before, renders.get())
-                };
-                let (before, after) = push(cx).await;
+                let (before, after) = push_early(handle, &renders, cx).await;
                 anyhow::ensure!(after > before, "the early frame waited for vsync");
-                let (before, after) = push(cx).await;
-                anyhow::ensure!(after == before, "two early frames in one vsync interval");
+                // The present wakes the idle worker, which scans at once, mid-interval,
+                // and serves the follow-up frame the present requested.
+                anyhow::ensure!(request_frames_unpaced(&vsync, &worker) && is_invalidated(hwnd));
+                paint(hwnd)?;
+                let (before, after) = push_early(handle, &renders, cx).await;
+                anyhow::ensure!(
+                    after == before,
+                    "an unpaced scan allowed a second early frame in one vsync interval"
+                );
                 anyhow::ensure!(
                     request_frames(&vsync, &worker) && is_invalidated(hwnd),
                     "the second frame was dropped"
@@ -3014,6 +3048,7 @@ mod tests {
                     &worker,
                     None,
                     FrameRequestSource::LocalSchedule,
+                    ScanPacing::AfterVblank,
                     |target| {
                         attempted = Some(target);
                         Err(E_FAIL.into())
@@ -5273,7 +5308,57 @@ mod tests {
         vsync: &super::registry::VsyncWindows,
         worker: &crate::vsync_worker::VsyncWorker,
     ) -> bool {
-        vsync.request_frames(worker, None, gpui::FrameRequestSource::LocalSchedule)
+        vsync.request_frames(
+            worker,
+            None,
+            gpui::FrameRequestSource::LocalSchedule,
+            ScanPacing::AfterVblank,
+        )
+    }
+
+    /// Runs the scan the vsync worker does at once when woken from idle.
+    fn request_frames_unpaced(
+        vsync: &super::registry::VsyncWindows,
+        worker: &crate::vsync_worker::VsyncWorker,
+    ) -> bool {
+        vsync.request_frames(
+            worker,
+            None,
+            gpui::FrameRequestSource::LocalSchedule,
+            ScanPacing::Unpaced,
+        )
+    }
+
+    struct CountRenders(std::rc::Rc<std::cell::Cell<usize>>);
+
+    impl gpui::Render for CountRenders {
+        fn render(
+            &mut self,
+            _: &mut gpui::Window,
+            _: &mut gpui::Context<Self>,
+        ) -> impl gpui::IntoElement {
+            self.0.set(self.0.get() + 1);
+            gpui::Empty
+        }
+    }
+
+    /// Notifies the view, requests an early frame, and returns the render
+    /// count before the update and once the early frame's task has run.
+    async fn push_early(
+        handle: gpui::WindowHandle<CountRenders>,
+        renders: &std::cell::Cell<usize>,
+        cx: &mut gpui::AsyncWindowContext,
+    ) -> (usize, usize) {
+        let before = renders.get();
+        handle
+            .update(cx, |_, window, cx| {
+                cx.notify();
+                window.request_early_frame();
+            })
+            .unwrap();
+        // The early frame was queued during the update, ahead of this task.
+        cx.foreground_executor().spawn(async {}).await;
+        (before, renders.get())
     }
 
     /// Delivers `WM_PAINT` now if the window is invalid.

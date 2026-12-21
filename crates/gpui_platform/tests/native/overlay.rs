@@ -171,8 +171,10 @@ async fn early_frame_draws_before_work_queued_after_it(cx: &mut AsyncApp) {
         })
         .await
         .unwrap();
-    // A second push checks that coalesced requests don't block later ones.
-    for push in 0..2 {
+    // Several pushes make a pass by luck, with a display tick landing between
+    // the update and the check, unlikely. Later pushes also check that
+    // coalesced requests don't block the next one.
+    for push in 0..8 {
         // Frames that draw nothing leave the overlay idle, with no present in
         // the current refresh interval.
         for _ in 0..2 {

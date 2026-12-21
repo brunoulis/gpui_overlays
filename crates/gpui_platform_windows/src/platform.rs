@@ -437,7 +437,13 @@ impl WindowsPlatform {
                 worker.run(
                     || vsync_provider.wait_for_vsync(),
                     device_monitor,
-                    |at, source| Some(all_windows.upgrade()?.request_frames(&worker, at, source)),
+                    |at, source, pacing| {
+                        Some(
+                            all_windows
+                                .upgrade()?
+                                .request_frames(&worker, at, source, pacing),
+                        )
+                    },
                 );
             })
             .detach();
