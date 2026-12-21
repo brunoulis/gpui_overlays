@@ -6,7 +6,10 @@ use std::{
     os::windows::ffi::{OsStrExt as _, OsStringExt as _},
     path::{Path, PathBuf},
     rc::{Rc, Weak},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
     time::Duration,
 };
 
@@ -29,7 +32,10 @@ use windows::{
             Power::*,
             SystemInformation::*,
             SystemServices::{GUID_POWER_SAVING_STATUS, POWER_REQUEST_CONTEXT_VERSION},
-            Threading::{POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT, REASON_CONTEXT_0},
+            Threading::{
+                GetCurrentThreadId, POWER_REQUEST_CONTEXT_SIMPLE_STRING, REASON_CONTEXT,
+                REASON_CONTEXT_0,
+            },
         },
         UI::{Input::KeyboardAndMouse::*, Shell::*, WindowsAndMessaging::*},
     },
@@ -53,7 +59,9 @@ use crate::system_notifications::SystemNotificationState;
 use crate::util::{get_window_long, load_cursor, set_window_long, system_appearance};
 use crate::vsync::VSyncProvider;
 use crate::vsync_worker::VsyncWorker;
-use crate::window::{Activation, WindowRegistry, WindowResources, WindowsWindowInner};
+use crate::window::{
+    Activation, WindowRegistry, WindowResources, WindowsWindowInner, hide_thread_windows,
+};
 use crate::wrapper::SafeHwnd;
 use gpui::*;
 
@@ -553,12 +561,18 @@ impl Platform for WindowsPlatform {
         if self.window_resources.is_some() {
             self.connect_initially();
         }
+        // SAFETY: Reads the calling thread's ID; no pointers are involved.
+        MESSAGE_LOOP_THREAD.store(unsafe { GetCurrentThreadId() }, Ordering::SeqCst);
+        gpui::set_platform_poison_listener(wake_message_loop);
         on_finish_launching();
 
         while self.inner.dispatch_next_message() {}
         // Shutdown runs GPUI code (quit observers, window teardown that waits on
         // foreground tasks), which a poisoned instance no longer dispatches.
         if gpui::platform_poisoned() {
+            // Nothing pumps this thread's messages any more, so hide its windows now: a shown
+            // overlay would keep covering, and taking clicks from, the window beneath it.
+            hide_thread_windows();
             return;
         }
         self.inner.shutdown();
@@ -1804,6 +1818,16 @@ unsafe extern "system" fn window_procedure(
     }
 
     result
+}
+
+/// The thread running `WindowsPlatform::run`'s message loop.
+static MESSAGE_LOOP_THREAD: AtomicU32 = AtomicU32::new(0);
+
+/// Wakes the message loop, so `run` leaves it even when another thread poisoned the platform.
+fn wake_message_loop() {
+    let thread = MESSAGE_LOOP_THREAD.load(Ordering::SeqCst);
+    // SAFETY: The message carries no payload; posting to a thread that has exited only fails.
+    _ = unsafe { PostThreadMessageW(thread, WM_NULL, WPARAM(0), LPARAM(0)) };
 }
 
 fn credential_target_name(key: &str) -> Result<Vec<u16>> {

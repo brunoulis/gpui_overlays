@@ -254,6 +254,8 @@ pub use platform::VisualTestPlatform;
 pub use platform::WindowingModes;
 #[cfg(all(any(target_os = "linux", target_os = "freebsd"), feature = "wayland"))]
 pub use platform::layer_shell;
+#[doc(hidden)]
+pub use platform::set_platform_poison_listener;
 pub use platform::{
     A11yCallbacks, ActivityGuard, AppLifecyclePhase, AsKeystroke, AtlasEntry, AtlasKey,
     Autocapitalize, Capslock, ClipboardEntry, ClipboardItem, ClipboardReadError, ClipboardString,
@@ -282,13 +284,13 @@ pub use platform::{
 pub use platform::{GpuStats, GpuStatsUnsupported};
 #[expect(deprecated)]
 pub use platform::{OwnedMenu, OwnedMenuItem, OwnedOsMenu};
-pub use platform::{PlatformPanic, platform_poisoned, set_platform_panic_hook};
+pub use platform::{
+    PlatformPanic, platform_panic_boundary, platform_poisoned, set_platform_panic_hook,
+};
 #[doc(inline)]
 pub use platform::{RunnableVariant, TimerResolutionGuard};
 #[cfg(any(test, feature = "test-support"))]
 pub use platform::{TestDispatcher, TestPlatform, TestWindow};
-#[doc(hidden)]
-pub use platform::{platform_panic_boundary, set_platform_poison_listener};
 pub use profiler::{
     ActionStatistics, ActionTiming, ActiveTiming, GLOBAL_THREAD_TIMINGS, GlobalThreadTimings,
     GuardedTaskTimings, ProfilingCollector, SerializedLocation, SerializedTaskTiming,

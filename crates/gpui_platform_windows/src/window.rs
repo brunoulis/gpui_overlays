@@ -53,7 +53,7 @@ use crate::window::direct_manipulation::DirectManipulationHandler;
 use gpui::overlay::{OverlayOptions, TaskbarPresence};
 use gpui::*;
 
-pub(crate) use registry::WindowRegistry;
+pub(crate) use registry::{WindowRegistry, hide_thread_windows};
 
 /// Shared by the windows of one platform, independent of the current GPU session.
 pub(crate) struct WindowResources {
@@ -1469,6 +1469,7 @@ impl PlatformWindow for WindowsWindow {
             .resources
             .executor
             .spawn(async move {
+                // SAFETY: The command takes no pointers, and a destroyed HWND only fails the call.
                 unsafe { ShowWindowAsync(hwnd, command).ok().log_err() };
             })
             .detach();

@@ -160,6 +160,8 @@ unsafe fn build_classes() {
             decl.register()
         }
     }
+    // SAFETY: runs once at startup on the main thread, before anything reads the class static,
+    // and each method's signature matches its selector's notification handler.
     unsafe {
         EMBEDDED_OBSERVER_CLASS = {
             let mut decl = ClassBuilder::new(c"GPUIEmbeddedObserver", class!(NSObject))
@@ -188,7 +190,7 @@ unsafe fn build_classes() {
 
 /// How a [`MacPlatform`] relates to `NSApplication` and the main run loop.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum MacPlatformMode {
+pub(crate) enum MacPlatformMode {
     /// GPUI creates `NSApplication`, installs its delegate and runs the main run loop.
     Windowed,
     /// GPUI runs the main run loop without a Dock icon, menu bar or windows.
@@ -213,6 +215,7 @@ enum HostOwnedOperation {
     HideOtherApps,
     UnhideOtherApps,
     SetActivationPolicy,
+    SetWindowAppearance,
 }
 
 pub struct MacPlatform(Mutex<MacPlatformState>, MainThreadMarker);
@@ -971,6 +974,10 @@ impl Platform for MacPlatform {
     }
 
     fn set_window_appearance(&self, appearance: Option<WindowAppearance>) {
+        // The appearance belongs to `NSApplication`, so it would restyle the host too.
+        if self.skip_host_owned(HostOwnedOperation::SetWindowAppearance) {
+            return;
+        }
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
             // `None` clears the override by setting a nil appearance, so the app
@@ -1517,11 +1524,14 @@ impl Platform for MacPlatform {
 }
 
 unsafe fn get_mac_platform(object: &AnyObject) -> &MacPlatform {
+    // SAFETY: the caller's contract is `live_mac_platform`'s.
     unsafe { live_mac_platform(object) }.expect("platform ivar is null")
 }
 
 /// The platform `object`'s ivar points at, or `None` once it has been cleared.
 unsafe fn live_mac_platform(object: &AnyObject) -> Option<&MacPlatform> {
+    // SAFETY: the caller passes the app delegate or the embedded observer on the main thread.
+    // Both declare the `*mut c_void` platform ivar, which holds null or a live `MacPlatform`.
     unsafe {
         let platform_ptr = *mac_platform_ivar(object).load::<*mut c_void>(object);
         (platform_ptr as *const MacPlatform).as_ref()
@@ -1631,8 +1641,8 @@ fn register_platform_observers(observer: &AnyObject) {
 /// `onSystemSleep:` and `onSystemWake:` (see `build_classes`).
 fn register_system_power_observers(observer: &AnyObject) {
     let center = NSWorkspace::sharedWorkspace().notificationCenter();
-    // SAFETY: both selectors are declared on the delegate class with the
-    // notification-handler signature these observers are invoked with.
+    // SAFETY: both selectors are declared on the delegate and embedded observer classes with
+    // the notification-handler signature these observers are invoked with.
     unsafe {
         center.addObserver_selector_name_object(
             observer,

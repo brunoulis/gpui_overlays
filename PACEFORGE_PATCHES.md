@@ -1,6 +1,6 @@
 # Parches PaceForge sobre GPUI
 
-Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
+Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit principal, a veces seguido de commits de corrección.
 
 | Parche | Commit | Estado | Upstream |
 |--------|--------|--------|----------|
@@ -10,7 +10,8 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Un commit por parche.
 | P5 | b68312d9 + b1eca1f3 | local | - |
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
 | P7 (Task 12) | 487035cf | local | - |
-| Task 13 (ejemplo `overlay` y cierre) | este commit | local | - |
+| Task 13 (ejemplo `overlay` y cierre) | ff7bb2e1 + f7396934 | local | - |
+| Revisión final (F1–F15) | este commit | local | - |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
@@ -50,6 +51,16 @@ Humo automático: arranca, sigue vivo a los 6 s y no escribe nada en stderr. Nad
 
 Todo lo de Windows queda pendiente de QA en Windows.
 
+## QA en Windows (pendiente)
+Las mismas comprobaciones (a)–(e), dos veces: con DirectComposition (por defecto) y con
+`GPUI_DISABLE_DIRECT_COMPOSITION=1`.
+
+- (d) Arrastrar una ventana `WS_EX_NOACTIVATE` puede mostrar solo el contorno durante el arrastre.
+  Arreglo conocido si pasa: tratar `WM_MOVING`/`WM_SIZING`.
+- Un overlay no se activa desde el menú de sistema ni desde el botón de la barra de tareas
+  (minimizar, restaurar; maximizar está deshabilitado).
+- Tras un panic, las ventanas del hilo de GPUI se ocultan y dejan de tapar el juego.
+
 ## Verificación automática (2026-12-21)
 Cada comando tal como se ejecutó, con su propio flag:
 
@@ -72,3 +83,16 @@ Cada comando tal como se ejecutó, con su propio flag:
 - Sin la feature `windows-manifest`, el manifiesto del exe tiene que declarar Common Controls v6 y DPI PerMonitorV2.
 - Con `panic = "abort"`, la frontera de panic no tiene efecto.
 - En modo embebido, el anfitrión debe cerrar las ventanas de GPUI antes de soltar el `ApplicationHandle`; si no, GPUI queda envenenado al ejecutar una tarea de cierre.
+- Las llamadas del anfitrión a GPUI (`ApplicationHandle::update`, closures en la cola principal de GCD) quedan fuera de la frontera de panic:
+  un panic ahí llega al anfitrión o, a través del trampolín `extern "C"` de dispatch2, aborta Flutter. Cada llamada pasa por el
+  ejecutor de primer plano de GPUI o va envuelta en `gpui::platform_panic_boundary`. Cuando `gpui::platform_poisoned()` es `true`
+  o el gancho ha saltado, el anfitrión deja de llamar a GPUI.
+- El envenenamiento es de todo el proceso y permanente: tras un panic, GPUI está muerto hasta reiniciar el proceso.
+  Relanzar el hilo o la app no lo revive.
+- El gancho de `set_platform_panic_hook` corre en el hilo que hizo panic (cualquiera, quizá dentro de un callback del SO) y no debe llamar a GPUI.
+- Windows, tras envenenar: `run` oculta las ventanas del hilo y vuelve. Al soltar la `App`, los `Drop` del usuario corren sin frontera
+  en el hilo del anfitrión; un panic ahí llega al anfitrión (se puede capturar) y un doble panic aborta.
+
+## Notas de rebase
+- P5 en macOS no tiene un punto de entrada común: ≈100 métodos de AppKit van envueltos a mano con `guarded!`.
+  Ese envoltorio reindenta los cuerpos, así que al rebasar se revisan los conflictos con `git diff -w`; casi todos son espacios.

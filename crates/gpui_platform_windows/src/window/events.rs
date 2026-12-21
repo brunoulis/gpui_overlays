@@ -52,6 +52,28 @@ fn should_suppress_syscommand(wparam: WPARAM, lparam: LPARAM) -> bool {
     cmd == SC_KEYMENU && lparam.0 != VK_SPACE.0 as isize
 }
 
+/// What a window that never activates does with a system command.
+#[derive(Debug, PartialEq, Eq)]
+enum NonActivatingSyscommand {
+    /// `DefWindowProc` runs the command.
+    Default,
+    /// The command is dropped: Win32 maximizes only by activating.
+    Ignore,
+    /// The window is shown with this command, which leaves activation alone.
+    Show(SHOW_WINDOW_CMD),
+}
+
+/// `DefWindowProc` minimizes with `SW_MINIMIZE`, which activates the next window, and
+/// restores and maximizes by activating the window itself.
+fn non_activating_syscommand(wparam: WPARAM) -> NonActivatingSyscommand {
+    match (wparam.0 & 0xFFF0) as u32 {
+        SC_MAXIMIZE => NonActivatingSyscommand::Ignore,
+        SC_MINIMIZE => NonActivatingSyscommand::Show(SW_SHOWMINNOACTIVE),
+        SC_RESTORE => NonActivatingSyscommand::Show(SW_SHOWNOACTIVATE),
+        _ => NonActivatingSyscommand::Default,
+    }
+}
+
 impl WindowsWindowInner {
     pub(super) fn handle_msg(
         self: &Rc<Self>,
@@ -138,7 +160,7 @@ impl WindowsWindowInner {
             WM_KEYUP => self.handle_keyup_msg(wparam, lparam),
             WM_CHAR => self.handle_char_msg(wparam),
             WM_SYSCHAR => self.handle_syschar_msg(handle, wparam),
-            WM_SYSCOMMAND => should_suppress_syscommand(wparam, lparam).then_some(0),
+            WM_SYSCOMMAND => self.handle_syscommand_msg(handle, wparam, lparam),
             WM_PASTE => self.handle_paste_msg(),
             WM_IME_STARTCOMPOSITION => self.handle_ime_position(handle),
             WM_IME_COMPOSITION => self.handle_ime_composition(handle, lparam),
@@ -157,6 +179,22 @@ impl WindowsWindowInner {
             WM_GPUI_GPU_DEVICE_LOST => self.handle_gpui_events(handle, msg, wparam, lparam),
             _ => None,
         }
+    }
+
+    fn handle_syscommand_msg(&self, handle: HWND, wparam: WPARAM, lparam: LPARAM) -> Option<isize> {
+        if self.never_activates() {
+            match non_activating_syscommand(wparam) {
+                NonActivatingSyscommand::Default => {}
+                NonActivatingSyscommand::Ignore => return Some(0),
+                NonActivatingSyscommand::Show(command) => {
+                    // SAFETY: This is the live HWND receiving WM_SYSCOMMAND, and the command
+                    // takes no pointers.
+                    unsafe { ShowWindowAsync(handle, command).ok().log_err() };
+                    return Some(0);
+                }
+            }
+        }
+        should_suppress_syscommand(wparam, lparam).then_some(0)
     }
 
     fn handle_move_msg(self: &Rc<Self>, handle: HWND) -> Option<isize> {
@@ -336,9 +374,16 @@ impl WindowsWindowInner {
             return;
         }
         let set = if wanted {
-            // shortcut: WM_TIMER has ~15.6 ms resolution; move to the vsync worker if switching latency matters on Windows QA.
+            // shortcut: WM_TIMER rounds up to the ~15.6 ms system tick (~64 Hz at USER_TIMER_MINIMUM); move to the vsync worker if switching latency matters on Windows QA.
             // SAFETY: Sets a timer on the live HWND from its UI thread.
-            let id = unsafe { SetTimer(Some(self.hwnd), INPUT_REGION_TIMER_ID, 16, None) };
+            let id = unsafe {
+                SetTimer(
+                    Some(self.hwnd),
+                    INPUT_REGION_TIMER_ID,
+                    USER_TIMER_MINIMUM,
+                    None,
+                )
+            };
             if id == 0 {
                 log::error!(
                     "unable to create input region timer: {}",
@@ -1636,7 +1681,10 @@ impl WindowsWindowInner {
                 (SC_MOVE, self.is_movable && !maximized),
                 (SC_SIZE, self.is_resizable && !maximized),
                 (SC_MINIMIZE, self.is_minimizable),
-                (SC_MAXIMIZE, self.is_resizable && !maximized),
+                (
+                    SC_MAXIMIZE,
+                    self.is_resizable && !maximized && !self.never_activates(),
+                ),
             ] {
                 let state = if enabled {
                     MF_ENABLED
@@ -2041,11 +2089,34 @@ pub(super) fn notify_frame_changed(handle: HWND) {
 
 #[cfg(test)]
 mod tests {
-    use super::hidden_titlebar_getobject_result;
-    use windows::Win32::{
-        Foundation::{E_NOINTERFACE, LPARAM},
-        UI::WindowsAndMessaging::{OBJID_CLIENT, OBJID_TITLEBAR},
+    use super::{
+        NonActivatingSyscommand, hidden_titlebar_getobject_result, non_activating_syscommand,
     };
+    use windows::Win32::{
+        Foundation::{E_NOINTERFACE, LPARAM, WPARAM},
+        UI::WindowsAndMessaging::{
+            OBJID_CLIENT, OBJID_TITLEBAR, SC_CLOSE, SC_MAXIMIZE, SC_MINIMIZE, SC_MOVE, SC_RESTORE,
+            SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE,
+        },
+    };
+
+    #[test]
+    fn test_non_activating_syscommands_never_activate() {
+        let command = |sc: u32| non_activating_syscommand(WPARAM(sc as usize));
+        assert_eq!(command(SC_MAXIMIZE), NonActivatingSyscommand::Ignore);
+        assert_eq!(
+            command(SC_MINIMIZE),
+            NonActivatingSyscommand::Show(SW_SHOWMINNOACTIVE)
+        );
+        assert_eq!(
+            command(SC_RESTORE),
+            NonActivatingSyscommand::Show(SW_SHOWNOACTIVATE)
+        );
+        // A caption double-click sends SC_MAXIMIZE with the hit-test code in the low bits.
+        assert_eq!(command(SC_MAXIMIZE | 2), NonActivatingSyscommand::Ignore);
+        assert_eq!(command(SC_MOVE), NonActivatingSyscommand::Default);
+        assert_eq!(command(SC_CLOSE), NonActivatingSyscommand::Default);
+    }
 
     #[test]
     fn test_hidden_titlebar_suppresses_native_titlebar_getobject() {

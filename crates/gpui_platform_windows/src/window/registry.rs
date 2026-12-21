@@ -15,7 +15,9 @@ use windows::Win32::{
     Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Gdi::{RDW_INVALIDATE, RedrawWindow},
     System::Threading::GetCurrentThreadId,
-    UI::WindowsAndMessaging::{EnumThreadWindows, IsWindowVisible, PostMessageW},
+    UI::WindowsAndMessaging::{
+        EnumThreadWindows, IsWindowVisible, PostMessageW, SW_HIDE, ShowWindow,
+    },
 };
 
 use crate::messages::WM_GPUI_PRESENTABILITY_CHANGED;
@@ -148,6 +150,16 @@ impl WindowRegistry {
 
     pub(crate) fn vsync_windows(&self) -> std::sync::Weak<VsyncWindows> {
         Arc::downgrade(&self.vsync)
+    }
+}
+
+/// Hides the calling thread's top-level windows now, for a poisoned platform whose message
+/// loop no longer runs the `ShowWindowAsync` and `DestroyWindow` that dropping a window queues.
+pub(crate) fn hide_thread_windows() {
+    for hwnd in thread_windows().unwrap_or_default() {
+        // SAFETY: The HWNDs belong to this thread, which makes the synchronous call, and
+        // `ShowWindow` takes no pointers. A window destroyed since enumeration only fails it.
+        _ = unsafe { ShowWindow(hwnd, SW_HIDE) };
     }
 }
 

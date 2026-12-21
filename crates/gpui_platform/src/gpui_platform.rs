@@ -27,7 +27,14 @@ pub fn headless() -> gpui::Application {
 ///
 /// Create that application before calling this. GPUI then leaves application-wide behavior
 /// to the host: quitting, restarting, menus, the Dock menu, opening URLs, reopening,
-/// activation, hiding and the activation policy are skipped with a warning.
+/// activation, hiding, the activation policy and the app-wide appearance are skipped with a
+/// warning.
+///
+/// The host's own calls into GPUI, such as [`gpui::ApplicationHandle::update`] or closures it
+/// queues on the main queue, run outside GPUI's panic boundary. Route each one through GPUI's
+/// foreground executor or wrap it in [`gpui::platform_panic_boundary`], and stop calling into
+/// GPUI once [`gpui::platform_poisoned`] is true or the panic hook has fired. Poisoning lasts
+/// until the process restarts.
 #[cfg(target_os = "macos")]
 pub fn embedded() -> gpui::Application {
     gpui::Application::with_platform(Rc::new(gpui_platform_macos::MacPlatform::new_embedded()))

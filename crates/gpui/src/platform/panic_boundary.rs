@@ -2,8 +2,10 @@
 //! entry points (window procedures, AppKit methods, dispatcher trampolines).
 //!
 //! The first panic poisons the process: later boundary calls skip their
-//! closure, because the application state may be half updated. The boundary
-//! only takes effect with `panic = "unwind"`.
+//! closure, because the application state may be half updated. Poisoning is
+//! process-wide and permanent: GPUI stays dead until the process restarts, and
+//! running the app again, on the same thread or a new one, doesn't revive it.
+//! The boundary only takes effect with `panic = "unwind"`.
 
 use std::{
     any::Any,
@@ -32,13 +34,17 @@ static LISTENER: Mutex<Option<fn()>> = Mutex::new(None);
 
 /// Registers a platform-internal function called once, when the process is
 /// poisoned and before the host's hook. It must not run GPUI code; macOS uses
-/// it to enqueue hiding its windows.
+/// it to enqueue hiding its windows, and Windows to wake its message loop.
 #[doc(hidden)]
 pub fn set_platform_poison_listener(listener: fn()) {
     *LISTENER.lock().unwrap_or_else(|e| e.into_inner()) = Some(listener);
 }
 
 /// Registers the function called once, with the first caught panic.
+///
+/// The hook runs synchronously on the panicking thread, which can be any thread,
+/// possibly inside an OS callback. It must not call into GPUI: hand the panic to
+/// the host's own code, for example over a channel, and return.
 pub fn set_platform_panic_hook(hook: impl Fn(&PlatformPanic) + Send + Sync + 'static) {
     *HOOK.lock().unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(hook));
 }
@@ -59,7 +65,14 @@ fn payload_message(payload: &(dyn Any + Send)) -> String {
 }
 
 /// Runs `f`; returns `fallback()` if it panics or the process is poisoned.
-#[doc(hidden)]
+///
+/// GPUI wraps its own platform callbacks in this boundary. A host that calls
+/// into GPUI from its own callbacks, such as `ApplicationHandle::update` or a
+/// closure it queues on the main thread, wraps each call too, or routes it
+/// through GPUI's foreground executor, whose tasks run inside the boundary.
+/// Otherwise a panic there unwinds into the host, or aborts at an `extern "C"`
+/// frame. Once [`platform_poisoned`] is true, or the hook has fired, stop
+/// calling into GPUI.
 pub fn platform_panic_boundary<R>(fallback: impl FnOnce() -> R, f: impl FnOnce() -> R) -> R {
     if platform_poisoned() {
         return fallback();

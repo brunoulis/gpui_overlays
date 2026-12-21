@@ -237,6 +237,10 @@ impl ApplicationHandle {
     /// Invoke `f` with the app context. Must not be called re-entrantly from code that
     /// is already inside an update; the app state is a `RefCell` and will panic on a
     /// double borrow.
+    ///
+    /// This runs outside GPUI's panic boundary: wrap the call in
+    /// [`platform_panic_boundary`](crate::platform_panic_boundary), and stop calling it once
+    /// [`platform_poisoned`](crate::platform_poisoned) is true.
     pub fn update<R>(&self, f: impl FnOnce(&mut App) -> R) -> R {
         let cx = &mut *self.app.borrow_mut();
         f(cx)

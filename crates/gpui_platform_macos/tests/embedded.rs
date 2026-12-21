@@ -13,7 +13,7 @@ fn main() {}
 mod embedded {
     use core_foundation_sys::runloop::{CFRunLoopRunInMode, kCFRunLoopDefaultMode};
     use futures::channel::oneshot;
-    use gpui::{AppContext as _, EmptyView, Platform as _, WindowOptions};
+    use gpui::{AppContext as _, EmptyView, Platform as _, WindowAppearance, WindowOptions};
     use gpui_platform_macos::MacPlatform;
     use objc2::{
         ClassType, MainThreadMarker, msg_send,
@@ -170,6 +170,14 @@ mod embedded {
         check(
             !TERMINATE_REQUESTED.load(Ordering::SeqCst),
             "cx.quit() asked the host application to terminate",
+        );
+
+        handle.update(|cx| cx.set_window_appearance(Some(WindowAppearance::Dark)));
+        // SAFETY: `appearance` is a getter with no arguments on the live application.
+        let appearance: *const AnyObject = unsafe { msg_send![&app, appearance] };
+        check(
+            appearance.is_null(),
+            "set_window_appearance changed the host application's appearance",
         );
 
         // Close GPUI's window first: its close handler needs the app to still be alive.

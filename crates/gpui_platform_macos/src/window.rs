@@ -1634,7 +1634,15 @@ struct InputRegionTimer(Retained<AnyObject>);
 impl InputRegionTimer {
     fn start(window_state: Weak<Mutex<MacWindowState>>) -> Self {
         // The timer retains the block, so the block holds the window state weakly.
-        let block = RcBlock::new(move |_timer: *mut AnyObject| {
+        let block = RcBlock::new(move |timer: *mut AnyObject| {
+            if gpui::platform_poisoned() {
+                // A poisoned process never drops the window state that would invalidate it.
+                // SAFETY: `NSTimer` passes itself, live for the call; `invalidate` is idempotent.
+                unsafe {
+                    let _: () = msg_send![timer, invalidate];
+                }
+                return;
+            }
             guarded!((), { track_input_region(&window_state) })
         });
         // SAFETY: Runs on the main thread, where window state lives. `NSTimer` copies the
@@ -3086,6 +3094,7 @@ unsafe fn is_gpui_window(window: *mut AnyObject) -> bool {
 }
 
 unsafe fn is_overlay(window: *mut AnyObject) -> bool {
+    // SAFETY: the caller passes a live object, and `OVERLAY_PANEL_CLASS` is registered at startup.
     unsafe { msg_send![window, isKindOfClass: OVERLAY_PANEL_CLASS] }
 }
 
@@ -3174,11 +3183,16 @@ extern "C" fn no(_: &AnyObject, _: Sel) -> Bool {
 
 extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
     guarded!(
+        // SAFETY: AppKit is deallocating `this`, a GPUI NSWindow carrying the window state ivar.
+        // After a panic the state may be half updated, so it is leaked instead of dropped,
+        // and the superclass still frees the object.
         unsafe {
             leak_window_state(this);
             let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
         },
         {
+            // SAFETY: AppKit is deallocating `this`, a GPUI NSWindow carrying the window state
+            // ivar, which nothing else uses from here on; the superclass then frees the object.
             unsafe {
                 drop_window_state(this);
                 let _: () = msg_send![super(this, class!(NSWindow)), dealloc];
@@ -3189,11 +3203,16 @@ extern "C" fn dealloc_window(this: &AnyObject, _: Sel) {
 
 extern "C" fn dealloc_view(this: &AnyObject, _: Sel) {
     guarded!(
+        // SAFETY: AppKit is deallocating `this`, a GPUI NSView carrying the window state ivar.
+        // After a panic the state may be half updated, so it is leaked instead of dropped,
+        // and the superclass still frees the object.
         unsafe {
             leak_window_state(this);
             let _: () = msg_send![super(this, class!(NSView)), dealloc];
         },
         {
+            // SAFETY: AppKit is deallocating `this`, a GPUI NSView carrying the window state
+            // ivar, which nothing else uses from here on; the superclass then frees the object.
             unsafe {
                 drop_window_state(this);
                 let _: () = msg_send![super(this, class!(NSView)), dealloc];
