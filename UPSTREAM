@@ -1,2 +1,3 @@
 zed-industries/gpui a923622dad256b17ee2b95f64d7d847f510754cd 2026-12-21
-# upstream/main no ha avanzado más allá de esta base (0 commits por delante al 2026-12-21).
+# El 2026-12-22 upstream/main (3a887c8b) va 18 commits por delante. Fusionarlo da conflictos en gpui: Cargo.toml, app.rs,
+# app/async_context.rs, app/test_context.rs y executor.rs. Se espera a que upstream publique versión.

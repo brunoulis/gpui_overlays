@@ -6,7 +6,7 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 |--------|--------|--------|----------|
 | P0 | c2f6e191 + 1a31d823 | local | - |
 | P1 | d26ab730 + 95b09aa6 | local | - |
-| P2/P3 | c949e599 + 37e7df05 | local | - |
+| P2/P3 | c949e599 + 37e7df05 + 819c4a56 + 08756059 | local | - |
 | P5 | b68312d9 + b1eca1f3 | local | - |
 | P6 | 193b2c2d + 0ea26487 + 51db4954 | local | - |
 | P7 (Task 12) | 487035cf | local | - |
@@ -22,14 +22,15 @@ Medida sobre la base sin parches (a923622d), 2026-12-21:
 
 - macOS: `cargo check -p gpui -p gpui_platform_macos --features gpui_platform_macos/runtime_shaders` → verde.
   Sin `runtime_shaders` falla por entorno (falta el Metal Toolchain: `xcodebuild -downloadComponent MetalToolchain`), no por el código.
+  Resuelto: el Metal Toolchain está instalado desde el 2026-12-22.
 - Windows: `cargo check -p gpui_platform -p gpui_platform_windows --target x86_64-pc-windows-msvc` → **falla de base** (entorno):
   `crates/gpui_platform_windows/build.rs:15` panic `NotAttempted("llvm-rc")`; falta `llvm-rc` en esta máquina.
   Resuelto el 2026-12-21: `llvm-rc` está en `/opt/homebrew/opt/llvm/bin` (ver «Cómo comprobar en este Mac»).
 
 ## Cómo comprobar en este Mac
-Falta el Metal Toolchain, así que se usan estas rutas:
+El Metal Toolchain ya está instalado, así que `runtime_shaders` no hace falta (comprobado el 2026-12-22):
 
-- macOS: `cargo check -p gpui_platform --features runtime_shaders`
+- macOS: `cargo check -p gpui_platform`
 - Windows sin manifiesto (no necesita `llvm-rc`):
   - `cargo check -p gpui_platform --target x86_64-pc-windows-msvc --no-default-features`
   - `cargo check -p gpui_platform_windows --target x86_64-pc-windows-msvc --no-default-features --features gpui/default,d3d11`
@@ -42,7 +43,7 @@ Con `windows-manifest` activo (por defecto) el build script necesita `llvm-rc`, 
 Ejemplo: `crates/gpui/examples/overlay.rs` (overlay transparente de 320×120 con contador a 60 FPS y botón «Clic aquí»,
 más una ventana de control con «Bloquear», «Solo botón» y «Desbloquear»).
 
-Comando que funciona en este Mac (sin Metal Toolchain):
+Comando (`runtime_shaders` evita depender del Metal Toolchain):
 `cargo run -p gpui --example overlay --features gpui_platform/runtime_shaders`
 
 Humo automático: arranca, sigue vivo a los 6 s y no escribe nada en stderr. Nada más se ha comprobado a ojo.
@@ -56,6 +57,11 @@ Humo automático: arranca, sigue vivo a los 6 s y no escribe nada en stderr. Nad
 | (e) Se ve en todos los escritorios y sobre una app a pantalla completa | pendiente de verificación manual (macOS) |
 
 Todo lo de Windows queda pendiente de QA en Windows.
+
+## Tests de Windows en CI
+`.github/workflows/paceforge_windows.yml` ejecuta los tests y Clippy de upstream en `windows-2022` con cada push a `paceforge/main`
+que cambie algo más que documentación. Los tests de Windows no corren en el Mac: allí solo se compilan. La CI no sustituye a la QA
+visual: no comprueba que el clic llegue a otra aplicación ni cómo se ve el overlay.
 
 ## QA en Windows (pendiente)
 Las mismas comprobaciones (a)–(e), dos veces: con DirectComposition (por defecto) y con
