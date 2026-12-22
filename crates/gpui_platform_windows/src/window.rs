@@ -2950,6 +2950,50 @@ mod tests {
     }
 
     #[test]
+    fn an_overlay_stays_layered_while_its_input_region_changes() -> anyhow::Result<()> {
+        use crate::util::get_window_long;
+        use gpui::{AppContext, Empty, WindowKind, WindowOptions, overlay::OverlayOptions};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            GWL_EXSTYLE, GetLayeredWindowAttributes, WINDOW_EX_STYLE, WS_EX_LAYERED,
+            WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TRANSPARENT,
+        };
+
+        inspect_window(gpui::WindowBounds::Windowed, None, async |cx, _, _| {
+            let options = WindowOptions {
+                kind: WindowKind::Overlay(OverlayOptions::default()),
+                show: false,
+                ..Default::default()
+            };
+            let overlay = cx.open_window(options, |_, cx| cx.new(|_| Empty)).await?;
+            let hwnd = overlay.update(cx, |_, window, _| window_hwnd(window))?;
+            let steps = [
+                ("open", None, false),
+                ("pass-through", Some(&[][..]), true),
+                ("interactive again", None, false),
+            ];
+            for (step, region, passes_input) in steps {
+                overlay.update(cx, |_, window, _| window.set_input_region(region))?;
+                let style = WINDOW_EX_STYLE(get_window_long(hwnd, GWL_EXSTYLE) as u32);
+                anyhow::ensure!(
+                    style.contains(WS_EX_LAYERED | WS_EX_NOACTIVATE),
+                    "{step}: the overlay lost a style: {style:?}"
+                );
+                anyhow::ensure!(
+                    style.contains(WS_EX_TRANSPARENT) == passes_input,
+                    "{step}: wrong pass-through state: {style:?}"
+                );
+                if !style.contains(WS_EX_NOREDIRECTIONBITMAP) {
+                    // Without attributes, a layered redirection surface isn't drawn.
+                    // SAFETY: Queries this live window without output pointers.
+                    unsafe { GetLayeredWindowAttributes(hwnd, None, None, None) }
+                        .with_context(|| format!("{step}: the overlay isn't drawn"))?;
+                }
+            }
+            Ok(())
+        })?
+    }
+
+    #[test]
     fn an_early_frame_paints_at_most_once_per_vsync_interval() -> anyhow::Result<()> {
         use gpui::WindowBounds;
         use std::{cell::Cell, rc::Rc};
