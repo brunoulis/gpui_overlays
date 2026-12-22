@@ -330,22 +330,20 @@ impl WindowsWindowInner {
         let Some(accept) = self.state.input_region.borrow_mut().update(cursor, buttons) else {
             return;
         };
-        let pass_through = (WS_EX_TRANSPARENT | WS_EX_LAYERED).0 as isize;
         // Keep the other extended styles, such as an overlay's `WS_EX_NOACTIVATE`.
-        let style = get_window_long(self.hwnd, GWL_EXSTYLE);
-        let style = if accept {
-            style & !pass_through
+        let old = WINDOW_EX_STYLE(get_window_long(self.hwnd, GWL_EXSTYLE) as u32);
+        let new = if accept {
+            // `WS_EX_LAYERED` stays: only `WS_EX_TRANSPARENT` decides who gets the input, and
+            // the cursor can cross a partial region often.
+            old & !WS_EX_TRANSPARENT
         } else {
-            style | pass_through
+            // Other processes' windows only get the input with both styles.
+            old | WS_EX_TRANSPARENT | WS_EX_LAYERED
         };
         // SAFETY: Sets the extended style of the live HWND on its UI thread.
-        unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, style) };
-        if !accept {
-            // A layered window without attributes or `UpdateLayeredWindow` isn't drawn, which
-            // hides a window presented through a redirection surface (without DirectComposition).
-            // Opaque alpha keeps it as it was. Removing `WS_EX_LAYERED` drops the attributes.
-            // SAFETY: The live HWND now has `WS_EX_LAYERED`, which this call requires.
-            unsafe { SetLayeredWindowAttributes(self.hwnd, COLORREF(0), 255, LWA_ALPHA) }.log_err();
+        unsafe { set_window_long(self.hwnd, GWL_EXSTYLE, new.0 as isize) };
+        if !old.contains(WS_EX_LAYERED) && new.contains(WS_EX_LAYERED) {
+            keep_layered_window_drawn(self.hwnd);
         }
     }
 
@@ -2062,6 +2060,17 @@ fn hidden_titlebar_getobject_result(hide_title_bar: bool, lparam: LPARAM) -> Opt
     } else {
         None
     }
+}
+
+/// Windows doesn't draw a layered window's redirection surface until the window has attributes.
+/// A window presented through DirectComposition has no such surface, so it needs none.
+pub(super) fn keep_layered_window_drawn(handle: HWND) {
+    let style = WINDOW_EX_STYLE(get_window_long(handle, GWL_EXSTYLE) as u32);
+    if style.contains(WS_EX_NOREDIRECTIONBITMAP) {
+        return;
+    }
+    // SAFETY: The caller passes a live HWND with `WS_EX_LAYERED`, which this call requires.
+    unsafe { SetLayeredWindowAttributes(handle, COLORREF(0), 255, LWA_ALPHA) }.log_err();
 }
 
 pub(super) fn notify_frame_changed(handle: HWND) {

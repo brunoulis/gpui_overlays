@@ -1125,6 +1125,9 @@ impl WindowResources {
         let hwnd = creation_result?;
         let this = this.unwrap();
 
+        if dwexstyle.contains(WS_EX_LAYERED) {
+            events::keep_layered_window_drawn(hwnd);
+        }
         register_drag_drop(&this)?;
         set_non_rude_hwnd(hwnd, !fullscreen);
         configure_dwm_dark_mode(hwnd, appearance, windows_build_number);
@@ -2611,7 +2614,8 @@ fn overlay_styles(options: OverlayOptions, is_resizable: bool) -> (WINDOW_EX_STY
         WS_POPUP
     };
     (
-        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_NOREDIRECTIONBITMAP | taskbar,
+        // Layered from the start, so that the input region only toggles `WS_EX_TRANSPARENT`.
+        WS_EX_TOPMOST | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_NOREDIRECTIONBITMAP | taskbar,
         style,
     )
 }
