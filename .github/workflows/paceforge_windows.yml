@@ -1,0 +1,25 @@
+# Runs upstream's Windows checks on this fork's branch. Development happens on
+# macOS, where the Windows backend compiles but its tests can't run.
+name: PaceForge Windows
+
+on:
+  push:
+    branches: [paceforge/main]
+    paths-ignore: ['**.md', 'docs/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  windows:
+    uses: ./.github/workflows/native.yml
+    with:
+      linux: false
+      macos: false
+      windows: true
+      # Also selects its dependents, such as `gpui_platform` and its native tests.
+      test_crates: gpui_platform_windows
