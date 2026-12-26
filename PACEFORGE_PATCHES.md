@@ -16,6 +16,9 @@ Base: ver `UPSTREAM`. Rama: `paceforge/main`. Cada parche tiene su commit princi
 | P9 (liveness of foreground tasks after the app is released) | cdc5b764 + a04bab7a + 508f509f | local | candidato |
 | P10 (`Window::request_early_frame`: dibujo temprano tras un push) | 96b93c5a + 86bfd709 | local | candidato |
 | P11 (`OverlayOptions::presentation`: `Immediate` sin display sync) | c19410c5 + 78e13ffa | local | candidato |
+| P12 (macOS: estado de Metal compartido y dos drawables por overlay) | 512e15de | local | candidato |
+| P13 (`Window::paint_antialiased_rect` y `paint_antialiased_outline`: bordes fraccionarios como Direct2D) | d0dbc9cd | local | candidato |
+| P14 (Windows: el hilo de vsync que despierta tarde no pierde otro refresco) | 51b1a21a | local | candidato |
 
 ## Línea base
 Medida sobre la base sin parches (a923622d), 2026-12-21:
@@ -67,6 +70,8 @@ visual: no comprueba que el clic llegue a otra aplicación ni cómo se ve el ove
 Las mismas comprobaciones (a)–(e), dos veces: con DirectComposition (por defecto) y con
 `GPUI_DISABLE_DIRECT_COMPOSITION=1`.
 
+- P13: al subir a `paceforge/main`, la CI «PaceForge Windows» compila el HLSL y pasa los tests. A mano: compilar con `fxc` y pasar `cargo test -p gpui_platform --test renderer`.
+- P14: `cargo test -p gpui_platform_windows vsync` y contar frames perdidos a 240 Hz con el simulador cargando la CPU.
 - (d) Arrastrar una ventana `WS_EX_NOACTIVATE` puede mostrar solo el contorno durante el arrastre.
   Arreglo conocido si pasa: tratar `WM_MOVING`/`WM_SIZING`.
 - Un overlay no se activa desde el menú de sistema ni desde el botón de la barra de tareas
@@ -134,6 +139,110 @@ no gana nada (24,0 / 27,8 / 30,6 ms): un commit en el tick tarda unos 19 ms en v
   presenta con `Present(0, …)` para todas las ventanas, así que `Synced` e `Immediate` se comportan igual (documentado; sin cambio).
   Linux, la web e iOS rechazan los overlays, así que no tienen nada que decidir. Por defecto, `Synced`: igual que antes.
 
+## Memoria y CPU de overlays (P12)
+- `gpui_renderer_metal`: dispositivo, cola y pipelines viven en `DeviceState`, uno por contexto de renderer, no uno por ventana.
+  La cola admite 512 command buffers: con los 64 por defecto, 22 ventanas ocupadas (3 en vuelo cada una) bloquearían el hilo principal.
+  El búfer de instancias empieza en 256 KiB, no en 2 MiB, y crece si hace falta.
+- `gpui_platform_macos`: los overlays usan 2 drawables; el resto de ventanas sigue con 3.
+- El atlas de glifos sigue siendo por ventana a propósito: el desalojo y `take_glyphs_invalidated` suponen un solo consumidor.
+- Unos 194 MB del footprint son del driver de Metal y no dependen de GPUI: un programa mínimo que solo limpia una textura ya los gasta. Solo se ocupan mientras se dibuja: con todo quieto pasan a ser recuperables y un proceso con un overlay baja a 21–29 MB (medido 2026-12-26).
+- Un overlay sin cambios visibles no pinta ni despierta al display link. Lo que más CPU ahorra es comparar el modelo ya formateado
+  (`PartialEq`) antes de `cx.notify()`. Ejemplo: `PfOverlay` en `flutter_gpui_lab`.
+
 ## Notas de rebase
 - P5 en macOS no tiene un punto de entrada común: ≈100 métodos de AppKit van envueltos a mano con `guarded!`.
   Ese envoltorio reindenta los cuerpos, así que al rebasar se revisan los conflictos con `git diff -w`; casi todos son espacios.
+
+## Bordes fraccionarios (P13)
+`paint_quad` redondea los bordes a píxel; Direct2D los antialiasa. Las dos funciones nuevas usan la primitiva `Shadow`
+sin desenfoque, que ya existía en Metal, HLSL y WGSL. El contorno necesita que la sombra interior rasterice medio píxel
+más por lado: es el único cambio de shader, repetido en los tres.
+
+Instrucciones por frame, 10 overlays, 240 envíos/s, macOS (M3 Max, 2026-12-26):
+
+| Overlay del lab | Quads redondeados a píxel | Bordes exactos con `Path` | Bordes exactos con P13 |
+|---|---|---|---|
+| Standings, todo cambia en cada frame | 3,40 M | 4,15 M | 3,32 M |
+| Input Telemetry con traza | sin medir | 1,03 M | 0,73 M |
+
+Comprobado en macOS: catálogo visual idéntico (86 imágenes a 1x y 1,5x, sin la fuente CJK), tests compartidos de
+`crates/gpui_platform/tests/renderer.rs` y WGSL validado con naga. **El HLSL no se ha compilado**: no hay `fxc` en este
+Mac. Pendiente de QA en Windows.
+
+## Ritmo a 240 Hz en Windows (P14)
+Si el hilo de vsync empezaba a esperar a menos de 1 ms del siguiente refresco, `wait_for_vsync` lo tomaba por un monitor
+dormido y dormía un intervalo entero. A 240 Hz basta con 3,2 ms de retraso. Ahora una espera corta vale si el hilo
+pasó al menos medio intervalo fuera. Encontrado leyendo el código: falta medir en Windows cuántos frames recupera. Los
+tests del módulo solo se han ejecutado aquí sobre una copia de la lógica sin tipos de Windows.
+
+## Presupuesto de un refresco a 240 Hz (4,17 ms)
+Banco `rust/overlay_bench` de `flutter_gpui_lab`, sin pantalla, con GPU y texto reales, un paso cada 1/240 s, escala 2x,
+en un M3 Max (2026-12-26). Tiempo desde que llega el dato hasta que la CPU termina de pintar **las 10 ventanas**.
+Rango de cinco pasadas por caso, con otras aplicaciones abiertas:
+
+| Overlays | p50 | p99 | Máx. | Frames fuera de plazo |
+|---|---|---|---|---|
+| 10 Input Telemetry en curva, cada uno con otras opciones | 0,24–0,35 ms | 0,67–1,02 ms | 1,50–2,38 ms | 0 de 117.750 |
+| 5 Input Telemetry + 5 Standings (2 cambios/s) | 0,21–0,22 ms | 0,65–1,74 ms | 2,12–7,14 ms | 29 de 59.125, todos en una pasada |
+| 10 Standings, todo el texto cambia en cada frame | 1,16–1,30 ms | 2,30–2,84 ms | 3,41–8,98 ms | 66 de 117.750, en dos pasadas |
+
+Segunda sesión del mismo día, con Docker al 100 % de un núcleo y RustDesk capturando la pantalla. Cinco pasadas por caso,
+alternadas:
+
+| Overlays | p50 | p99 | Máx. | Frames fuera de plazo |
+|---|---|---|---|---|
+| 5 Input Telemetry + 5 Standings (2 cambios/s) | 0,40–0,41 ms | 1,57–1,67 ms | 6,38–6,92 ms | 192 de 59.125 (0,32 %) |
+| Los cuatro tipos; Fuel y Relative a 60 cambios/s | 0,35–0,36 ms | 2,72–2,85 ms | 5,55–14,68 ms | 122 de 47.135 (0,26 %) |
+| Carrera: 7 tipos en 10 ventanas; Inputs, Delta, Radar y Tacómetro a 240 datos/s | 0,19–0,28 ms | 0,77–1,44 ms | 1,50–3,09 ms | 0 de 57.080 |
+| Lo mismo, repetido más tarde | 0,25–0,29 ms | 1,97–2,20 ms | 3,99–4,66 ms | 13 de 57.080 (0,02 %) |
+| Diez tipos en 10 ventanas (13 tandas), con Crono, Ángulo muerto y Bandera | 0,19–0,33 ms (5 tandas) | 1,44–2,15 ms | 2,88–9,40 ms y una parada suelta de 123 ms, sin explicar | 226 de 171.704 (0,13 %), 187 de ellos por esa parada |
+| Los mismos diez, en otra sesión (5 tandas) | 0,14–0,23 ms | 0,63–1,57 ms | 1,15–12,56 ms | 8 de 66.040 (0,01 %) |
+| Doce tipos en 12 ventanas, con Neumáticos y Barra de información (5 tandas, alternadas con las anteriores) | 0,16–0,24 ms | 0,71–1,83 ms | 1,33–3,41 ms | 0 de 78.350 |
+| Los mismos doce, en otra sesión (5 tandas) | 0,25–0,36 ms | 1,87–2,22 ms | 3,66–7,47 ms | 8 de 78.350 (0,01 %) |
+| Dieciséis tipos en 16 ventanas, con cuatro avisos que parpadean o laten (5 tandas, alternadas con las anteriores) | 0,32–0,35 ms | 2,00–2,15 ms | 3,30–12,42 ms | 25 de 118.305 (0,02 %) |
+| Los mismos dieciséis, en otra sesión (5 tandas) | 0,26–0,37 ms | 0,83–2,20 ms | 1,85–10,72 ms | 11 de 118.305 (0,01 %) |
+| Veinte tipos en 20 ventanas, con Ayuda de boxes, Batalla, Viento y Tiempo (5 tandas, alternadas con las anteriores) | 0,32–0,33 ms | 1,70–1,99 ms | 3,23–5,03 ms | 1 de 154.285 |
+| Los mismos veinte, más tarde (5 tandas) | 0,32–0,36 ms | 1,05–1,95 ms | 2,21–10,33 ms | 13 de 154.285 (0,01 %) |
+| Veinticuatro tipos en 24 ventanas, con Nombre de curva, Chat de Twitch, Inspector y Mapa plano (5 tandas, alternadas con las anteriores) | 0,38–0,42 ms | 1,24–2,09 ms | 2,43–3,62 ms, y una parada de 29,95 ms sin explicar | 72 de 188.765 (0,04 %), todos en la tanda de esa parada |
+| Los mismos veinticuatro, más tarde (5 tandas) | 0,38–0,42 ms | 1,21–4,07 ms | 2,29–15,18 ms | 367 de 185.398 (0,20 %), 355 de ellos en una sola tanda |
+| Veintiséis tipos en 26 ventanas, con Mapa de pista y Minimapa (5 tandas, alternadas con las anteriores) | 0,40–0,44 ms | 1,38–2,20 ms | 3,21–13,45 ms | 25 de 215.665 (0,01 %) |
+| Diez mapas: cinco de pista y cinco minimapas (5 tandas) | 0,51–0,59 ms | 1,22–2,42 ms | 2,65–10,75 ms | 54 de 117.750 (0,05 %) |
+| Los mismos veintiséis, más tarde (5 tandas) | 0,39–0,41 ms | 2,16–2,26 ms | 3,82–5,69 ms | 11 de 215.665 (0,01 %) |
+| Veintinueve tipos en 29 ventanas, con Corner Coach, Black Box e Instrument Display (5 tandas, alternadas con las anteriores) | 0,40–0,43 ms | 1,93–2,21 ms | 3,37–5,63 ms | 16 de 240.695 (0,01 %) |
+| Diez paneles: solo esos tres tipos (5 tandas) | 0,61–0,62 ms | 2,11–2,15 ms | 3,28–8,32 ms | 35 de 117.730 (0,03 %) |
+
+- El primer caso empeora por la máquina, no por el código: el pintor anterior, alternado con el nuevo, da 36–40 retrasos por
+  pasada y el nuevo 41–68. Son unas cuatro ventanas por cada cambio de Standings, lo que encaja con varias tablas repintando a la vez.
+
+- CPU de la app Flutter entera en release (100 % = un núcleo), con 240 datos/s y pantalla a 120 Hz, tres pasadas. El
+  indicador giratorio de la página del laboratorio repinta Flutter en cada refresco y ensuciaba las medidas anteriores:
+
+  | Overlays | Indicador parado | Indicador girando |
+  |---|---|---|
+  | Ninguno, sin datos | 0,3–0,7 % | 13,8–14,6 % |
+  | 2 Viento | 10,3–14,3 % | 26,8–28,8 % |
+  | 10 Tiempo | 26,6–39,5 % | 40,1–43,4 % |
+  | 10 Input Telemetry | 35,3–44,2 % | 46,4–50,9 % |
+  | 27 Batalla | 59,4–69,5 % | 74,3–82,9 % |
+
+- El porcentaje de CPU depende de la frecuencia del núcleo. Para comparar tipos sirven mejor las instrucciones de toda la app
+  por cada fotograma de los overlays (2 ventanas, 240 datos/s, pantalla a 120 Hz, tres pasadas):
+
+  | Tipo | Millones de instrucciones por fotograma | CPU |
+  |---|---|---|
+  | Input Telemetry | 3,8–4,9 | 30,5–36,7 % |
+  | Black Box | 3,8–4,0 | 22,7–24,8 % |
+  | Instrument Display | 2,9–3,1 | 35,9–37,4 % |
+  | Corner Coach | 2,2–2,3 | 22,6–23,9 % |
+
+- Huella de memoria de la app en release (`footprint`, tres arranques): 316–478 MB con GPUI apagado y 331–484 MB con GPUI
+  arrancado sin overlays. En el mismo estado de la memoria gráfica, GPUI añade unos 15–20 MB. Esa memoria gráfica (200–350 MB)
+  la reserva Flutter y sube o baja de golpe unos 130 MB, también sin GPUI: compara solo medidas en el mismo estado. Con ella
+  en el nivel bajo, 4 Corner Coach dejan la app en 347–370 MB.
+- La GPU va aparte: 0,2–0,4 ms por ventana (p50). No incluye el compositor ni la presentación.
+- Demuestra que el trabajo cabe, no que Windows presente 240 frames por segundo.
+- Sin marcar el ritmo, el banco encola más trabajo del que la GPU termina y salen tirones de cientos de ms que la app
+  no tiene: allí cada ventana espera a sus búferes.
+- Abrir y cerrar 300 overlays en la app Flutter deja el footprint entre 154 y 168 MB: no hay fuga. Con Fuel y Relative, 100 de
+  cada uno, se estabiliza en 417 y 406 MB; la app Flutter sola, sin GPUI, ya ocupaba 444–460 MB en esa sesión (328–344 MB son
+  memoria gráfica).
