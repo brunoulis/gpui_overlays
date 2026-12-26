@@ -950,7 +950,13 @@ ShadowFragmentInput shadow_vertex(uint vertex_id: SV_VertexID, uint instance_id:
     uint shadow_id = batch_start_index + instance_id;
     Shadow shadow = shadows[shadow_id];
 
-    ClippedVertex vertex = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+    // An inset shadow is antialiased along its bounds, which reaches half a pixel outside them.
+    Bounds painted_bounds = shadow.bounds;
+    if (shadow.inset != 0u) {
+        painted_bounds.origin -= 0.5;
+        painted_bounds.size += 1.;
+    }
+    ClippedVertex vertex = clip_to_mask(unit_vertex, painted_bounds, shadow.content_mask);
     float4 device_position = to_device_position_impl(vertex.position);
     float4 color = hsla_to_rgba(shadow.color);
 

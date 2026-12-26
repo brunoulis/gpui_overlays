@@ -1119,7 +1119,10 @@ fn vs_shadow(@builtin(vertex_index) vertex_id: u32, @builtin(instance_index) ins
     var shadow = load_shadow(instance_id);
 
     var out = ShadowVarying();
-    let clipped = clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask);
+    // An inset shadow is antialiased along its bounds, which reaches half a pixel outside them.
+    let outset = select(0.0, 0.5, shadow.inset != 0u);
+    let painted_bounds = Bounds(shadow.bounds.origin - outset, shadow.bounds.size + 2.0 * outset);
+    let clipped = clip_to_mask(unit_vertex, painted_bounds, shadow.content_mask);
     out.position = to_device_position_impl(clipped.position);
     out.color = hsla_to_rgba(shadow.color);
     out.shadow_id = instance_id;

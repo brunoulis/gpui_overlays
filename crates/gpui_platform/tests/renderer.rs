@@ -10,7 +10,7 @@ use gpui::{
     AtlasKey, AtlasTile, Background, BgraImage, BorderStyle, Bounds, ColorSpace, ContentMask,
     Corners, DevicePixels, Edges, Hsla, ImageId, MonochromeSprite, PlatformAtlas,
     PlatformHeadlessRenderer, Point, PolychromeSprite, Quad, RenderImageParams, RenderSvgParams,
-    ScaledPixels, Scene, SharedString, Size, TransformationMatrix, linear_color_stop,
+    ScaledPixels, Scene, Shadow, SharedString, Size, TransformationMatrix, linear_color_stop,
     linear_gradient,
 };
 
@@ -163,6 +163,99 @@ fn quads_draw_with_distinct_colors() -> Result<()> {
     assert_pixel(&image, 24, 16, RED);
     assert_pixel(&image, 40, 16, BLUE);
     assert_pixel(&image, 56, 16, BLUE);
+    Ok(())
+}
+
+/// [`gpui::Window::paint_antialiased_rect`] relies on this.
+#[test]
+fn shadows_without_blur_cover_part_of_their_edge_pixels() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    for radius in [0., 5.] {
+        let mut scene = Scene::default();
+        scene.insert_primitive(Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: device_bounds(4., 4., 21., 16.),
+            content_mask: ContentMask {
+                bounds: device_bounds(0., 0., 32., 24.),
+            },
+            corner_radii: Corners::default(),
+            color: gpui::white(),
+            shape_bounds: device_bounds(4.25, 4.5, 20.25, 15.9),
+            shape_corner_radii: Corners::all(ScaledPixels(radius)),
+            inset: false.into(),
+            pad: 0,
+        });
+        scene.finish();
+        let image = renderer.render_scene_to_image(&scene, device_size(32, 24))?;
+        for (x, y, coverage) in [
+            (3, 10, 0.),
+            (4, 10, 0.75),
+            (5, 10, 1.),
+            (19, 10, 1.),
+            (20, 10, 0.25),
+            (21, 10, 0.),
+            (12, 3, 0.),
+            (12, 4, 0.5),
+            (12, 5, 1.),
+            (12, 15, 0.9),
+            (12, 16, 0.),
+        ] {
+            let level = (coverage * 255.) as u8;
+            assert_pixel(&image, x, y, [level, level, level, 255]);
+        }
+        // The corner pixel, which only the round corner leaves clear.
+        assert_eq!(rgba_pixel(&image, 4, 4) == BLACK, radius > 0.);
+    }
+    Ok(())
+}
+
+/// [`gpui::Window::paint_antialiased_outline`] relies on this.
+#[test]
+fn inset_shadows_without_blur_antialias_both_of_their_edges() -> Result<()> {
+    let mut renderer = headless_renderer()?;
+    let mut scene = Scene::default();
+    scene.insert_primitive(Shadow {
+        order: 0,
+        blur_radius: ScaledPixels(0.),
+        bounds: device_bounds(3.7, 4.5, 20.3, 16.2),
+        content_mask: ContentMask {
+            bounds: device_bounds(0., 0., 32., 24.),
+        },
+        corner_radii: Corners::default(),
+        color: gpui::white(),
+        shape_bounds: device_bounds(6.25, 7., 17.4, 13.5),
+        shape_corner_radii: Corners::default(),
+        inset: true.into(),
+        pad: 0,
+    });
+    scene.finish();
+    let image = renderer.render_scene_to_image(&scene, device_size(32, 24))?;
+    for (x, y, coverage) in [
+        // Across the left and right sides. The outermost pixels' centers are out of bounds.
+        (2, 10, 0.),
+        (3, 10, 0.3),
+        (4, 10, 1.),
+        (6, 10, 0.25),
+        (7, 10, 0.),
+        (16, 10, 0.),
+        (17, 10, 0.6),
+        (19, 10, 1.),
+        (20, 10, 0.3),
+        (21, 10, 0.),
+        // Across the top and bottom.
+        (12, 3, 0.),
+        (12, 4, 0.5),
+        (12, 6, 1.),
+        (12, 7, 0.),
+        (12, 13, 0.5),
+        (12, 15, 1.),
+        (12, 16, 0.2),
+        (12, 17, 0.),
+    ] {
+        let level = (coverage * 255.) as u8;
+        assert_pixel(&image, x, y, [level, level, level, 255]);
+    }
     Ok(())
 }
 
@@ -432,6 +525,13 @@ fn device_size(width: i32, height: i32) -> Size<DevicePixels> {
         width: DevicePixels(width),
         height: DevicePixels(height),
     }
+}
+
+fn device_bounds(left: f32, top: f32, right: f32, bottom: f32) -> Bounds<ScaledPixels> {
+    Bounds::from_corners(
+        gpui::point(ScaledPixels(left), ScaledPixels(top)),
+        gpui::point(ScaledPixels(right), ScaledPixels(bottom)),
+    )
 }
 
 fn solid_quad(x: f32, y: f32, width: f32, height: f32, color: Hsla) -> Quad {

@@ -5240,6 +5240,94 @@ impl Window {
         }
     }
 
+    /// Fill a rounded rectangle whose edges are antialiased where they are, instead of being
+    /// rounded to device pixels as [`Self::paint_quad`] does. Use it for shapes that move or grow
+    /// by less than a pixel, or that must match a renderer which doesn't round, like Direct2D.
+    /// It costs far less than building a [`Path`]. A side thinner than a device pixel is drawn
+    /// lighter or heavier than its size asks for.
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_antialiased_rect(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        color: impl Into<Hsla>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        if bounds.is_empty() {
+            return;
+        }
+        let scale_factor = self.scale_factor();
+        // A shadow without blur is this very shape, and every backend already draws it.
+        let shadow = Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: self.cover_bounds(bounds),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: Corners::default(),
+            color: color.into().opacity(self.element_opacity()),
+            shape_bounds: bounds.scale(scale_factor),
+            shape_corner_radii: corner_radii
+                .clamp_radii_for_quad_size(bounds.size)
+                .scale(scale_factor),
+            inset: false.into(),
+            pad: 0,
+        };
+        self.rendered_frame.insert_primitive(shadow);
+    }
+
+    /// Stroke the outline of a rounded rectangle, centered on it, with edges antialiased like
+    /// those of [`Self::paint_antialiased_rect`].
+    ///
+    /// This method should only be called as part of the paint phase of element drawing.
+    pub fn paint_antialiased_outline(
+        &mut self,
+        bounds: Bounds<Pixels>,
+        corner_radii: Corners<Pixels>,
+        width: Pixels,
+        color: impl Into<Hsla>,
+    ) {
+        self.invalidator.debug_assert_paint();
+
+        let outer = bounds.dilate(width / 2.);
+        if width <= Pixels::ZERO || outer.is_empty() {
+            return;
+        }
+        let hole = bounds.dilate(-width / 2.);
+        if hole.is_empty() {
+            let radii = corner_radii.map(|radius| *radius + width / 2.);
+            return self.paint_antialiased_rect(outer, radii, color);
+        }
+        let scale_factor = self.scale_factor();
+        let radii = corner_radii.clamp_radii_for_quad_size(bounds.size);
+        // Square corners stay square, as in a miter join.
+        let outer_radii = radii.map(|radius| {
+            if *radius > Pixels::ZERO {
+                *radius + width / 2.
+            } else {
+                Pixels::ZERO
+            }
+        });
+        let hole_radii = radii.map(|radius| (*radius - width / 2.).max(Pixels::ZERO));
+        // An inset shadow without blur fills its bounds except for the hole.
+        // shortcut: draw order ignores the half pixel antialiased outside `outer`. Dilate the
+        // shadow's bounds in `Primitive::clipped_bounds` if something ever shows through there.
+        let shadow = Shadow {
+            order: 0,
+            blur_radius: ScaledPixels(0.),
+            bounds: outer.scale(scale_factor),
+            content_mask: self.snapped_content_mask(),
+            corner_radii: outer_radii.scale(scale_factor),
+            color: color.into().opacity(self.element_opacity()),
+            shape_bounds: hole.scale(scale_factor),
+            shape_corner_radii: hole_radii.scale(scale_factor),
+            inset: true.into(),
+            pad: 0,
+        };
+        self.rendered_frame.insert_primitive(shadow);
+    }
+
     /// Paint the inset shadows from `shadows` into the scene at the current z-index. Should
     /// be called after the element's background so the shadow layers on top of the fill.
     /// Drop shadows are skipped; paint those with [`Self::paint_drop_shadows`] before the background.
@@ -11842,6 +11930,58 @@ mod tests {
                     quad.bounds,
                 );
             }
+        });
+    }
+
+    #[gpui::test]
+    fn test_antialiased_rects_keep_their_fractional_edges(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            window.clear_painted_scene();
+            let bounds = Bounds::new(point(px(4.3), px(4.6)), size(px(16.1), px(11.4)));
+            window.paint_antialiased_rect(bounds, Corners::all(px(100.)), crate::red());
+            window.paint_antialiased_rect(Bounds::default(), Corners::default(), crate::red());
+            let scale = window.scale_factor();
+            let covered = window.cover_bounds(bounds);
+            let [shadow] = window.flatten_painted_scene().shadows.as_slice() else {
+                panic!("only the rectangle with an area should paint");
+            };
+            assert_eq!(shadow.shape_bounds, bounds.scale(scale));
+            assert_eq!(shadow.bounds, covered);
+            assert_eq!(
+                shadow.shape_corner_radii,
+                Corners::all(px(5.7)).scale(scale)
+            );
+            assert_eq!(shadow.blur_radius, ScaledPixels(0.));
+        });
+    }
+
+    #[gpui::test]
+    fn test_antialiased_outlines_are_centered(cx: &mut TestAppContext) {
+        test_paint_at_scales(cx, |window| {
+            window.clear_painted_scene();
+            let bounds = Bounds::new(point(px(4.), px(6.)), size(px(20.), px(10.)));
+            let mut outline = |radius, width| {
+                let radii = Corners::all(px(radius));
+                window.paint_antialiased_outline(bounds, radii, px(width), crate::red());
+            };
+            outline(3., 2.);
+            outline(0., 2.);
+            // Too wide to leave a hole, and too thin to paint.
+            outline(3., 10.);
+            outline(3., 0.);
+            let scale = window.scale_factor();
+            let radii = |radius| Corners::all(px(radius)).scale(scale);
+            let [round, square, filled] = window.flatten_painted_scene().shadows.as_slice() else {
+                panic!("three of the four outlines should paint");
+            };
+            for outline in [round, square] {
+                assert_eq!(outline.bounds, bounds.dilate(px(1.)).scale(scale));
+                assert_eq!(outline.shape_bounds, bounds.dilate(px(-1.)).scale(scale));
+            }
+            assert_eq!(round.corner_radii, radii(4.));
+            assert_eq!(round.shape_corner_radii, radii(2.));
+            assert_eq!(square.corner_radii, radii(0.));
+            assert_eq!(filled.shape_bounds, bounds.dilate(px(5.)).scale(scale));
         });
     }
 

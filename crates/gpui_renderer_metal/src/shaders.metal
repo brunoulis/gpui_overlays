@@ -560,8 +560,16 @@ vertex ShadowFragmentInput shadow_vertex(
   float2 unit_vertex = float2(float(vertex_id & 1u), 0.5 * float(vertex_id & 2u));
   Shadow shadow = shadows[shadow_id];
 
+  // An inset shadow is antialiased along its bounds, which reaches half a pixel outside them.
+  Bounds_ScaledPixels painted_bounds = shadow.bounds;
+  if (shadow.inset != 0u) {
+    painted_bounds.origin.x -= 0.5;
+    painted_bounds.origin.y -= 0.5;
+    painted_bounds.size.width += 1.;
+    painted_bounds.size.height += 1.;
+  }
   ClippedVertex clipped =
-      clip_to_mask(unit_vertex, shadow.bounds, shadow.content_mask.bounds);
+      clip_to_mask(unit_vertex, painted_bounds, shadow.content_mask.bounds);
   float4 device_position =
       to_device_position_impl(clipped.position, viewport_size);
   float4 color = hsla_to_rgba(shadow.color);
