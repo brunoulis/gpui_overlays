@@ -27,6 +27,7 @@ const DEFAULT_VSYNC_INTERVAL: Duration = Duration::from_micros(16_666); // ~60Hz
 pub(crate) struct VSyncProvider {
     interval: Duration,
     f: Box<dyn Fn() -> bool>,
+    last_wait_ended: Option<Instant>,
 }
 
 impl VSyncProvider {
@@ -36,27 +37,40 @@ impl VSyncProvider {
             .log_err()
             .unwrap_or(DEFAULT_VSYNC_INTERVAL);
         let f = Box::new(|| unsafe { DwmFlush().is_ok() });
-        Self { interval, f }
+        Self {
+            interval,
+            f,
+            last_wait_ended: None,
+        }
     }
 
-    pub(crate) fn wait_for_vsync(&self) -> FrameRequestSource {
-        let vsync_start = Instant::now();
+    pub(crate) fn wait_for_vsync(&mut self) -> FrameRequestSource {
+        let wait_started = Instant::now();
         let wait_succeeded = (self.f)();
-        let elapsed = vsync_start.elapsed();
+        let elapsed = wait_started.elapsed();
         // DwmFlush and DCompositionWaitForCompositorClock returns very early
         // instead of waiting until vblank when the monitor goes to sleep or is
         // unplugged (nothing to present due to desktop occlusion). We use 1ms as
         // a threshold for the duration of the wait functions and fallback to
         // Sleep() if it returns before that. This could happen during normal
-        // operation for the first call after the vsync thread becomes non-idle,
-        // but it shouldn't happen often.
-        if !wait_succeeded || elapsed < VSYNC_INTERVAL_THRESHOLD {
+        // operation for the first call, but it shouldn't happen often.
+        //
+        // A thread that starts waiting late has only the rest of the refresh to
+        // wait for. At 240 Hz that is under 1ms as soon as the thread is 3.2ms
+        // late, and sleeping would then skip another refresh. Half an interval
+        // spent elsewhere is enough to keep this loop from spinning.
+        let started_late = self.last_wait_ended.is_some_and(|ended| {
+            wait_started.saturating_duration_since(ended) >= self.interval / 2
+        });
+        let source = if wait_succeeded && (elapsed >= VSYNC_INTERVAL_THRESHOLD || started_late) {
+            FrameRequestSource::NativeCallback
+        } else {
             log::trace!("VSyncProvider::wait_for_vsync() took less time than expected");
             std::thread::sleep(self.interval);
             FrameRequestSource::LocalSchedule
-        } else {
-            FrameRequestSource::NativeCallback
-        }
+        };
+        self.last_wait_ended = Some(Instant::now());
+        source
     }
 }
 
@@ -139,12 +153,13 @@ mod tests {
 
     #[test]
     fn successful_compositor_wait_reports_native_callback() {
-        let provider = VSyncProvider {
+        let mut provider = VSyncProvider {
             interval: Duration::ZERO,
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 true
             }),
+            last_wait_ended: None,
         };
 
         assert_eq!(
@@ -155,14 +170,51 @@ mod tests {
 
     #[test]
     fn failed_compositor_wait_reports_local_schedule_even_after_threshold() {
-        let provider = VSyncProvider {
+        let mut provider = VSyncProvider {
             interval: Duration::ZERO,
             f: Box::new(|| {
                 std::thread::sleep(VSYNC_INTERVAL_THRESHOLD * 2);
                 false
             }),
+            last_wait_ended: None,
         };
 
+        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+    }
+
+    /// A compositor wait that returns at once, `since_last_wait` after the previous one ended.
+    fn short_wait(since_last_wait: Duration, succeeded: bool) -> FrameRequestSource {
+        let mut provider = VSyncProvider {
+            interval: Duration::from_millis(4),
+            f: Box::new(move || succeeded),
+            last_wait_ended: Instant::now().checked_sub(since_last_wait),
+        };
+        provider.wait_for_vsync()
+    }
+
+    #[test]
+    fn a_late_thread_does_not_skip_another_refresh() {
+        assert_eq!(
+            short_wait(Duration::from_micros(3_500), true),
+            FrameRequestSource::NativeCallback
+        );
+        assert_eq!(
+            short_wait(Duration::from_micros(3_500), false),
+            FrameRequestSource::LocalSchedule
+        );
+    }
+
+    #[test]
+    fn a_compositor_that_never_waits_does_not_spin() {
+        let mut provider = VSyncProvider {
+            interval: Duration::from_millis(1),
+            f: Box::new(|| true),
+            // The first wait has nothing to compare with. A time to come keeps a slow test
+            // machine from making the second one look late.
+            last_wait_ended: None,
+        };
+        assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
+        provider.last_wait_ended = Some(Instant::now() + Duration::from_secs(60));
         assert_eq!(provider.wait_for_vsync(), FrameRequestSource::LocalSchedule);
     }
 }

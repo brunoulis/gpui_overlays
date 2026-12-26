@@ -433,7 +433,7 @@ impl WindowsPlatform {
             .dedicated()
             .name("VSyncProvider")
             .spawn(move |_| async move {
-                let vsync_provider = VSyncProvider::new();
+                let mut vsync_provider = VSyncProvider::new();
                 worker.run(
                     || vsync_provider.wait_for_vsync(),
                     device_monitor,
