@@ -1105,10 +1105,10 @@ impl MacWindow {
                     // WindowServer then shows a frame at its next composite, not the next vsync.
                     gpui::overlay::OverlayPresentation::Immediate => false,
                 };
-                renderer
-                    .layer()
-                    .expect("window renderer has a layer")
-                    .setDisplaySyncEnabled(display_sync);
+                let layer = renderer.layer().expect("window renderer has a layer");
+                layer.setDisplaySyncEnabled(display_sync);
+                // Overlays stay on screen by the dozen, and each drawable costs four bytes per pixel.
+                layer.setMaximumDrawableCount(2);
             }
             let allows_automatic_window_tabbing = tabbing_identifier.is_some();
             if allows_automatic_window_tabbing {

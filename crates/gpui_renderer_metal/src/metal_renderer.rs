@@ -45,6 +45,10 @@ const SHADERS_SOURCE_FILE: &str = include_str!(concat!(env!("OUT_DIR"), "/stitch
 /// Metal requires the offset a buffer is bound at to be 256-byte aligned.
 const INSTANCE_BUFFER_ALIGNMENT: usize = 256;
 const MAX_INSTANCE_BUFFER_SIZE: usize = 256 * 1024 * 1024;
+/// Metal blocks in `commandBuffer` once this many are uncompleted. Windows share
+/// one queue and each keeps up to three frames in flight, so Metal's default of
+/// 64 would stall the main thread with 22 busy windows.
+const MAX_COMMAND_BUFFERS_IN_FLIGHT: usize = 512;
 
 pub type Context = Arc<Mutex<InstanceBufferPool>>;
 pub type Renderer = MetalRenderer;
@@ -60,15 +64,38 @@ pub fn new_renderer(
 pub struct InstanceBufferPool {
     buffer_size: usize,
     buffers: Vec<InstanceBuffer>,
+    device_state: Option<Arc<DeviceState>>,
 }
 
 impl Default for InstanceBufferPool {
     fn default() -> Self {
         Self {
-            buffer_size: 2 * 1024 * 1024,
+            // Every frame in flight holds a buffer and a small window fills a few
+            // dozen KB, so start small. `grow` doubles it for heavier scenes.
+            buffer_size: 256 * 1024,
             buffers: Vec::new(),
+            device_state: None,
         }
     }
+}
+
+/// Immutable GPU objects shared by every renderer with the same [`Context`].
+/// Each command queue makes the driver reserve its own memory and dispatch
+/// queues, so one per window is expensive for apps with many small windows.
+struct DeviceState {
+    device: Retained<ProtocolObject<dyn MTLDevice>>,
+    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
+    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
 }
 
 struct InstanceBuffer {
@@ -117,104 +144,16 @@ impl InstanceBufferPool {
     }
 }
 
-pub struct MetalRenderer {
-    device: Retained<ProtocolObject<dyn MTLDevice>>,
-    layer: Option<Retained<CAMetalLayer>>,
-    is_apple_gpu: bool,
-    is_unified_memory: bool,
-    presents_with_transaction: bool,
-    /// For headless rendering, tracks whether output should be opaque
-    opaque: bool,
-    /// Whether the last scene drawn to the layer let native views show through it.
-    shows_native_views: bool,
-    command_queue: Retained<ProtocolObject<dyn MTLCommandQueue>>,
-    path_tiles_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    shadows_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    opaque_quads_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    underlines_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    monochrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
-    depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
-    depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-    instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    sprite_atlas: Rc<MetalAtlas>,
-    core_video_texture_cache: CFRetained<CVMetalTextureCache>,
-    /// Offscreen render target reused across `render_scene` calls when
-    /// rendering headlessly without reading pixels back.
-    #[cfg(any(test, feature = "headless-renderer"))]
-    headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
-}
-
-impl MetalRenderer {
-    /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
-    pub fn new(
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-        transparent: bool,
-        use_display_p3: bool,
-    ) -> Result<Self> {
-        let device = Self::create_device()?;
-        let layer = CAMetalLayer::new();
-        Self::configure_layer(&layer, &device, transparent, use_display_p3);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
-    }
-
-    /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
-    /// the backing layer UIKit creates for a view whose `layerClass` is
-    /// `CAMetalLayer`. The renderer retains the layer.
-    pub fn from_layer(
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-        layer: &CAMetalLayer,
-        transparent: bool,
-    ) -> Result<Self> {
-        let device = Self::create_device()?;
-        let layer = layer.retain();
-        Self::configure_layer(&layer, &device, transparent, false);
-        Self::new_internal(device, Some(layer), !transparent, instance_buffer_pool)
-    }
-
-    fn configure_layer(
-        layer: &CAMetalLayer,
-        device: &ProtocolObject<dyn MTLDevice>,
-        transparent: bool,
-        use_display_p3: bool,
-    ) {
-        layer.setDevice(Some(device));
-        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
-        if use_display_p3 {
-            // SAFETY: The constant is extern, from Core Graphics
-            let display_p3_name = unsafe { kCGColorSpaceDisplayP3 };
-            if let Some(display_p3_color_space) = CGColorSpace::with_name(Some(display_p3_name)) {
-                layer.setColorspace(Some(&display_p3_color_space));
-            } else {
-                log::error!("unable to create the Display P3 color space");
-            }
+impl DeviceState {
+    /// Returns the state shared by the renderers of `pool`, creating it for the first one.
+    fn shared(pool: &Mutex<InstanceBufferPool>) -> Result<Arc<Self>> {
+        let mut pool = pool.lock();
+        if let Some(state) = &pool.device_state {
+            return Ok(state.clone());
         }
-        // Support direct-to-display rendering if the window is not transparent
-        // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
-        layer.setOpaque(!transparent);
-        layer.setMaximumDrawableCount(3);
-        layer.setNeedsDisplayOnBoundsChange(true);
-        // UIKit sizes a view's backing layer itself; only AppKit-hosted
-        // layers need to track their superlayer's bounds.
-        #[cfg(target_os = "macos")]
-        layer.setAutoresizingMask(
-            objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
-                | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
-        );
-    }
-
-    /// Creates a new headless MetalRenderer for offscreen rendering without a window.
-    ///
-    /// This renderer can render scenes to images without requiring a CAMetalLayer,
-    /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
-    #[cfg(any(test, feature = "headless-renderer"))]
-    pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
-        let device = Self::create_device()?;
-        Self::new_internal(device, None, true, instance_buffer_pool)
+        let state = Arc::new(Self::new(Self::create_device()?)?);
+        pool.device_state = Some(state.clone());
+        Ok(state)
     }
 
     #[cfg(target_os = "macos")]
@@ -246,12 +185,7 @@ impl MetalRenderer {
         MTLCreateSystemDefaultDevice().context("accessing a compatible Metal device")
     }
 
-    fn new_internal(
-        device: Retained<ProtocolObject<dyn MTLDevice>>,
-        layer: Option<Retained<CAMetalLayer>>,
-        opaque: bool,
-        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
-    ) -> Result<Self> {
+    fn new(device: Retained<ProtocolObject<dyn MTLDevice>>) -> Result<Self> {
         #[cfg(feature = "runtime_shaders")]
         let library = device
             .newLibraryWithSource_options_error(
@@ -265,15 +199,6 @@ impl MetalRenderer {
                 SHADERS_METALLIB,
             ))
             .context("loading Metal library")?;
-
-        // Shared memory can be used only if CPU and GPU share the same memory space.
-        // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
-        // iOS does not support managed resources. Its simulator may report a
-        // non-unified host GPU even though resources must still use shared storage.
-        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
-        // Only Apple GPUs can create shared-storage textures on macOS.
-        // https://developer.apple.com/documentation/metal/mtlgpufamily
-        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
 
         let path_tiles_pipeline_state = build_pipeline_state(
             &device,
@@ -361,30 +286,12 @@ impl MetalRenderer {
         let depth_write_state = build_depth_stencil_state(&device, true)?;
         let depth_test_state = build_depth_stencil_state(&device, false)?;
 
-        let command_queue = device.newCommandQueue().context("creating command queue")?;
-        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
-        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
-        let mut cache = ptr::null_mut();
-        // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
-        let status = unsafe {
-            CVMetalTextureCache::create(None, None, &device, None, ptr::NonNull::from(&mut cache))
-        };
-        anyhow::ensure!(
-            status == kCVReturnSuccess,
-            "creating CoreVideo Metal texture cache: status {status}"
-        );
-        let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
-        // SAFETY: The successful create call transfers ownership of this non-null cache.
-        let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
+        let command_queue = device
+            .newCommandQueueWithMaxCommandBufferCount(MAX_COMMAND_BUFFERS_IN_FLIGHT)
+            .context("creating command queue")?;
 
         Ok(Self {
             device,
-            layer,
-            presents_with_transaction: false,
-            is_apple_gpu,
-            is_unified_memory,
-            opaque,
-            shows_native_views: false,
             command_queue,
             path_tiles_pipeline_state,
             shadows_pipeline_state,
@@ -397,6 +304,147 @@ impl MetalRenderer {
             native_views_pipeline_state,
             depth_write_state,
             depth_test_state,
+        })
+    }
+}
+
+pub struct MetalRenderer {
+    device_state: Arc<DeviceState>,
+    layer: Option<Retained<CAMetalLayer>>,
+    is_apple_gpu: bool,
+    is_unified_memory: bool,
+    presents_with_transaction: bool,
+    /// For headless rendering, tracks whether output should be opaque
+    opaque: bool,
+    /// Whether the last scene drawn to the layer let native views show through it.
+    shows_native_views: bool,
+    depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+    instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    sprite_atlas: Rc<MetalAtlas>,
+    core_video_texture_cache: CFRetained<CVMetalTextureCache>,
+    /// Offscreen render target reused across `render_scene` calls when
+    /// rendering headlessly without reading pixels back.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    headless_render_target: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+}
+
+impl MetalRenderer {
+    /// Creates a new MetalRenderer with a CAMetalLayer for window-based rendering.
+    pub fn new(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) -> Result<Self> {
+        let device_state = DeviceState::shared(&instance_buffer_pool)?;
+        let layer = CAMetalLayer::new();
+        Self::configure_layer(&layer, &device_state.device, transparent, use_display_p3);
+        Self::new_internal(
+            device_state,
+            Some(layer),
+            !transparent,
+            instance_buffer_pool,
+        )
+    }
+
+    /// Creates a renderer for a CAMetalLayer owned by a platform view, such as
+    /// the backing layer UIKit creates for a view whose `layerClass` is
+    /// `CAMetalLayer`. The renderer retains the layer.
+    pub fn from_layer(
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+        layer: &CAMetalLayer,
+        transparent: bool,
+    ) -> Result<Self> {
+        let device_state = DeviceState::shared(&instance_buffer_pool)?;
+        let layer = layer.retain();
+        Self::configure_layer(&layer, &device_state.device, transparent, false);
+        Self::new_internal(
+            device_state,
+            Some(layer),
+            !transparent,
+            instance_buffer_pool,
+        )
+    }
+
+    fn configure_layer(
+        layer: &CAMetalLayer,
+        device: &ProtocolObject<dyn MTLDevice>,
+        transparent: bool,
+        use_display_p3: bool,
+    ) {
+        layer.setDevice(Some(device));
+        layer.setPixelFormat(MTLPixelFormat::BGRA8Unorm);
+        if use_display_p3 {
+            // SAFETY: The constant is extern, from Core Graphics
+            let display_p3_name = unsafe { kCGColorSpaceDisplayP3 };
+            if let Some(display_p3_color_space) = CGColorSpace::with_name(Some(display_p3_name)) {
+                layer.setColorspace(Some(&display_p3_color_space));
+            } else {
+                log::error!("unable to create the Display P3 color space");
+            }
+        }
+        // Support direct-to-display rendering if the window is not transparent
+        // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
+        layer.setOpaque(!transparent);
+        layer.setMaximumDrawableCount(3);
+        layer.setNeedsDisplayOnBoundsChange(true);
+        // UIKit sizes a view's backing layer itself; only AppKit-hosted
+        // layers need to track their superlayer's bounds.
+        #[cfg(target_os = "macos")]
+        layer.setAutoresizingMask(
+            objc2_quartz_core::CAAutoresizingMask::LayerWidthSizable
+                | objc2_quartz_core::CAAutoresizingMask::LayerHeightSizable,
+        );
+    }
+
+    /// Creates a new headless MetalRenderer for offscreen rendering without a window.
+    ///
+    /// This renderer can render scenes to images without requiring a CAMetalLayer,
+    /// window, or AppKit. Use `render_scene_to_image()` to render scenes.
+    #[cfg(any(test, feature = "headless-renderer"))]
+    pub fn new_headless(instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>) -> Result<Self> {
+        let device_state = DeviceState::shared(&instance_buffer_pool)?;
+        Self::new_internal(device_state, None, true, instance_buffer_pool)
+    }
+
+    fn new_internal(
+        device_state: Arc<DeviceState>,
+        layer: Option<Retained<CAMetalLayer>>,
+        opaque: bool,
+        instance_buffer_pool: Arc<Mutex<InstanceBufferPool>>,
+    ) -> Result<Self> {
+        let device = &device_state.device;
+        // Shared memory can be used only if CPU and GPU share the same memory space.
+        // https://developer.apple.com/documentation/metal/setting-resource-storage-modes
+        // iOS does not support managed resources. Its simulator may report a
+        // non-unified host GPU even though resources must still use shared storage.
+        let is_unified_memory = cfg!(target_os = "ios") || device.hasUnifiedMemory();
+        // Only Apple GPUs can create shared-storage textures on macOS.
+        // https://developer.apple.com/documentation/metal/mtlgpufamily
+        let is_apple_gpu = device.supportsFamily(MTLGPUFamily::Apple1);
+
+        let supports_shared_storage = cfg!(target_os = "ios") || is_apple_gpu;
+        let sprite_atlas = Rc::new(MetalAtlas::new(device.clone(), supports_shared_storage));
+        let mut cache = ptr::null_mut();
+        // SAFETY: The output pointer is writable and both optional attribute dictionaries are absent.
+        let status = unsafe {
+            CVMetalTextureCache::create(None, None, device, None, ptr::NonNull::from(&mut cache))
+        };
+        anyhow::ensure!(
+            status == kCVReturnSuccess,
+            "creating CoreVideo Metal texture cache: status {status}"
+        );
+        let cache = ptr::NonNull::new(cache).context("retrieving CoreVideo Metal texture cache")?;
+        // SAFETY: The successful create call transfers ownership of this non-null cache.
+        let core_video_texture_cache = unsafe { CFRetained::from_raw(cache) };
+
+        Ok(Self {
+            device_state,
+            layer,
+            presents_with_transaction: false,
+            is_apple_gpu,
+            is_unified_memory,
+            opaque,
+            shows_native_views: false,
             depth_texture: None,
             instance_buffer_pool,
             sprite_atlas,
@@ -426,7 +474,7 @@ impl MetalRenderer {
     pub fn gpu_specs(&self) -> gpui::GpuSpecs {
         gpui::GpuSpecs {
             is_software_emulated: false,
-            device_name: self.device.name().to_string(),
+            device_name: self.device_state.device.name().to_string(),
             driver_name: "Metal".into(),
             driver_info: NSProcessInfo::processInfo()
                 .operatingSystemVersionString()
@@ -493,7 +541,7 @@ impl MetalRenderer {
         // the frames already committed, so none drawn at an older size is
         // presented after it.
         if self.presents_with_transaction
-            && let Some(flush) = self.command_queue.commandBuffer()
+            && let Some(flush) = self.device_state.command_queue.commandBuffer()
         {
             flush.commit();
             flush.waitUntilCompleted();
@@ -544,7 +592,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
         let mut writer = InstanceBufferWriter::new(
-            &self.device,
+            &self.device_state.device,
             &self.instance_buffer_pool,
             self.is_unified_memory,
         )?;
@@ -651,6 +699,7 @@ impl MetalRenderer {
             MTLStorageMode::Managed
         });
         let target_texture = self
+            .device_state
             .device
             .newTextureWithDescriptor(&texture_descriptor)
             .context("allocating offscreen render target")?;
@@ -705,7 +754,8 @@ impl MetalRenderer {
                     .setUsage(MTLTextureUsage::RenderTarget | MTLTextureUsage::ShaderRead);
                 texture_descriptor.setStorageMode(MTLStorageMode::Private);
                 self.headless_render_target = Some(
-                    self.device
+                    self.device_state
+                        .device
                         .newTextureWithDescriptor(&texture_descriptor)
                         .context("allocating headless render target")?,
                 );
@@ -732,7 +782,7 @@ impl MetalRenderer {
         viewport_size: Size<DevicePixels>,
         surface_textures: &mut Vec<CFRetained<CVMetalTexture>>,
     ) -> Result<Retained<ProtocolObject<dyn MTLCommandBuffer>>> {
-        let command_queue = self.command_queue.clone();
+        let command_queue = self.device_state.command_queue.clone();
         let command_buffer = command_queue
             .commandBuffer()
             .context("creating command buffer")?;
@@ -768,7 +818,7 @@ impl MetalRenderer {
         }
 
         self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+        command_encoder.setDepthStencilState(Some(&self.device_state.depth_test_state));
 
         let mut quad_cursor: u32 = 0;
         let mut path_tile_cursor = 0;
@@ -877,6 +927,7 @@ impl MetalRenderer {
             MTLStorageMode::Private
         });
         let depth_texture = self
+            .device_state
             .device
             .newTextureWithDescriptor(&descriptor)
             .context("allocating depth texture")?;
@@ -895,8 +946,8 @@ impl MetalRenderer {
         }
         let quad_count_value = quad_count as u32;
 
-        command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
-        command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+        command_encoder.setRenderPipelineState(&self.device_state.opaque_quads_pipeline_state);
+        command_encoder.setDepthStencilState(Some(&self.device_state.depth_write_state));
         // SAFETY: The scene's quads and the copied count match the shader layouts and slots.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -930,7 +981,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.native_views_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.native_views_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffer, and writer.finish publishes its writes.
         unsafe {
@@ -959,7 +1010,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.path_tiles_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.path_tiles_pipeline_state);
         // SAFETY: The scene's tile range and its curves and paints match the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1008,7 +1059,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.shadows_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.shadows_pipeline_state);
         // SAFETY: The scene's shadow range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1042,7 +1093,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.quads_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.quads_pipeline_state);
         // SAFETY: The scene's quad range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1076,7 +1127,7 @@ impl MetalRenderer {
             return;
         }
 
-        command_encoder.setRenderPipelineState(&self.underlines_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.underlines_pipeline_state);
         // SAFETY: The scene's underline range matches the uploaded shader layouts and slots.
         // Metal retains the buffers, and writer.finish publishes their writes.
         unsafe {
@@ -1118,7 +1169,8 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.monochrome_sprites_pipeline_state);
+        command_encoder
+            .setRenderPipelineState(&self.device_state.monochrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1169,7 +1221,8 @@ impl MetalRenderer {
             DevicePixels(texture.width() as i32),
             DevicePixels(texture.height() as i32),
         );
-        command_encoder.setRenderPipelineState(&self.polychrome_sprites_pipeline_state);
+        command_encoder
+            .setRenderPipelineState(&self.device_state.polychrome_sprites_pipeline_state);
         // SAFETY: The scene's sprite range and copied sizes match the shader layouts and slots.
         // Metal retains the buffers and texture, and writer.finish publishes the instance writes.
         unsafe {
@@ -1214,7 +1267,7 @@ impl MetalRenderer {
             return Ok(());
         }
 
-        command_encoder.setRenderPipelineState(&self.surfaces_pipeline_state);
+        command_encoder.setRenderPipelineState(&self.device_state.surfaces_pipeline_state);
         // SAFETY: The SurfaceBounds instances match the shader layout and slot.
         // Metal retains the buffers, and writer.finish publishes CPU writes before submission.
         unsafe {
@@ -1921,6 +1974,7 @@ mod tests {
             MTLStorageMode::Managed
         });
         let target_texture = renderer
+            .device_state
             .device
             .newTextureWithDescriptor(&descriptor)
             .unwrap();
@@ -1951,5 +2005,16 @@ mod tests {
             read_texture_to_image(&target_texture, opaque).unwrap(),
             image
         );
+    }
+    #[test]
+    fn renderers_of_one_context_share_device_state() -> Result<()> {
+        let context = Context::default();
+        let first = MetalRenderer::new(context.clone(), true, false)?;
+        let second = MetalRenderer::new(context, true, false)?;
+        assert!(Arc::ptr_eq(&first.device_state, &second.device_state));
+
+        let other = MetalRenderer::new(Context::default(), true, false)?;
+        assert!(!Arc::ptr_eq(&first.device_state, &other.device_state));
+        Ok(())
     }
 }
