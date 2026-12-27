@@ -107,14 +107,6 @@ mod embedded {
 
         let platform = Rc::new(MacPlatform::new_embedded());
         let gpui_app = gpui::Application::with_platform(platform.clone());
-        // Replaces the app's handler so the test sees the platform's screen observer fire.
-        let screens_changed = Rc::new(Cell::new(0));
-        platform.on_displays_changed(Box::new({
-            let screens_changed = screens_changed.clone();
-            move || screens_changed.set(screens_changed.get() + 1)
-        }));
-        // From here on the app owns the only reference, so dropping its handle drops the platform.
-        drop(platform);
 
         let launched = Rc::new(Cell::new(false));
         let (frame_tx, mut frame_rx) = oneshot::channel();
@@ -137,6 +129,16 @@ mod embedded {
                     .detach();
             }
         });
+
+        // Replaces the handler the app installed at launch, so the test sees the platform's
+        // screen observer fire.
+        let screens_changed = Rc::new(Cell::new(0));
+        platform.on_displays_changed(Box::new({
+            let screens_changed = screens_changed.clone();
+            move || screens_changed.set(screens_changed.get() + 1)
+        }));
+        // From here on the app owns the only reference, so dropping its handle drops the platform.
+        drop(platform);
 
         check(launched.get(), "run_embedded returned before launching");
         check(!app.isRunning(), "run_embedded called [NSApp run]");

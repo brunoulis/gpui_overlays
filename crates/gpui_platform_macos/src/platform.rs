@@ -5,16 +5,20 @@ use crate::{
 };
 use anyhow::{Context as _, anyhow};
 use block2::RcBlock;
-use core_foundation::{runloop::CFRunLoopRun, string::CFStringRef};
+use core_foundation::{
+    runloop::{CFRunLoopGetMain, CFRunLoopRun, CFRunLoopStop},
+    string::CFStringRef,
+};
 use ctor::ctor;
 use dispatch2::DispatchQueue;
 use futures::channel::oneshot;
 use gpui::{
     Action, ActivationPolicy, ActivityGuard, AnyWindowHandle, ClipboardImagePreferences,
-    ClipboardItem, CursorStyle, ForegroundExecutor, GraphicalEnvironment, KeyBinding, Keymap, Menu,
-    MenuItem, OsMenu, PathPromptOptions, Platform, PlatformDisplay, PlatformKeyboardLayout,
-    PlatformTextSystem, PlatformWindow, PowerMode, Result, SystemMenuType, Task, ThermalState,
-    WindowAppearance, WindowKind, WindowParams, WindowingRequest, popup::PopupNotSupportedError,
+    ClipboardItem, ClipboardKind, CursorStyle, ForegroundExecutor, GraphicalEnvironment,
+    HeadlessWindows, KeyBinding, Keymap, Menu, MenuItem, OsMenu, PathPromptOptions, Platform,
+    PlatformDisplay, PlatformKeyboardLayout, PlatformTextSystem, PlatformWindow, PowerMode, Result,
+    SystemMenuType, Task, ThermalState, WindowAppearance, WindowKind, WindowParams,
+    WindowingRequest, popup::PopupNotSupportedError,
 };
 use gpui_platform_apple::{
     keychain,
@@ -193,7 +197,7 @@ unsafe fn build_classes() {
 pub(crate) enum MacPlatformMode {
     /// GPUI creates `NSApplication`, installs its delegate and runs the main run loop.
     Windowed,
-    /// GPUI runs the main run loop without a Dock icon, menu bar or windows.
+    /// GPUI runs the main run loop without a Dock icon, menu bar or visible windows.
     Headless,
     /// Another framework owns `NSApplication`, its delegate and the main run loop. GPUI
     /// observes system notifications itself and leaves application-wide behavior to the host.
@@ -290,6 +294,8 @@ pub(crate) struct MacPlatformState {
     embedded_observer: Option<Retained<AnyObject>>,
     /// Host-owned operations already warned about, so each warns once.
     warned_host_owned: Vec<HostOwnedOperation>,
+    /// Opens the windows of a platform created headless, which never runs `NSApplication`.
+    headless_windows: Option<HeadlessWindows>,
     activation_policy: ActivationPolicy,
     application_created: bool,
     general_pasteboard: Option<Pasteboard>,
@@ -334,6 +340,14 @@ fn native_activation_policy(policy: ActivationPolicy) -> NSApplicationActivation
 }
 
 impl MacPlatform {
+    fn run_quit_callback(&self) {
+        let callback = self.0.lock().quit.take();
+        if let Some(mut callback) = callback {
+            callback();
+            self.0.lock().quit.get_or_insert(callback);
+        }
+    }
+
     pub fn new(headless: bool) -> Self {
         Self::with_mode(if headless {
             MacPlatformMode::Headless
@@ -369,6 +383,12 @@ impl MacPlatform {
 
         let state = Mutex::new(MacPlatformState {
             mode,
+            headless_windows: match mode {
+                MacPlatformMode::Headless => {
+                    Some(HeadlessWindows::new(foreground_executor.clone()))
+                }
+                MacPlatformMode::Windowed | MacPlatformMode::Embedded => None,
+            },
             embedded_observer: None,
             warned_host_owned: Vec::new(),
             activation_policy: ActivationPolicy::Regular,
@@ -678,16 +698,17 @@ impl Platform for MacPlatform {
 
     fn run(&self, on_finish_launching: Box<dyn FnOnce()>) {
         let mut state = self.0.lock();
+        if state.headless_windows.is_some() {
+            drop(state);
+            on_finish_launching();
+            // SAFETY: The platform is only created and run on the main thread.
+            unsafe { CFRunLoopRun() };
+            // `quit` stopped the loop. There is no app delegate to report termination to.
+            self.run_quit_callback();
+            return;
+        }
         match state.mode {
-            MacPlatformMode::Headless => {
-                drop(state);
-                on_finish_launching();
-                unsafe { CFRunLoopRun() };
-            }
-            MacPlatformMode::Windowed => {
-                state.finish_launching = Some(on_finish_launching);
-                drop(state);
-            }
+            MacPlatformMode::Windowed | MacPlatformMode::Headless => {}
             // The host already runs NSApplication and the main run loop.
             MacPlatformMode::Embedded => {
                 drop(state);
@@ -696,6 +717,8 @@ impl Platform for MacPlatform {
                 return;
             }
         }
+        state.finish_launching = Some(on_finish_launching);
+        drop(state);
 
         unsafe {
             let app: *mut AnyObject = msg_send![APP_CLASS, sharedApplication];
@@ -737,6 +760,10 @@ impl Platform for MacPlatform {
         self.0.lock().application_created = false;
     }
 
+    fn quits_after_last_window_by_default(&self) -> bool {
+        false
+    }
+
     fn quit(&self) {
         // Quitting the app causes us to close windows, which invokes `Window::on_close` callbacks
         // synchronously before this method terminates. If we call `Platform::quit` while holding a
@@ -748,11 +775,23 @@ impl Platform for MacPlatform {
         if self.skip_host_owned(HostOwnedOperation::Quit) {
             return;
         }
+        // Without `NSApplication` running, `terminate:` would exit without calling back.
+        let quit = if self.0.lock().headless_windows.is_some() {
+            stop_run_loop
+        } else {
+            terminate
+        };
+        // SAFETY: Neither function reads the context pointer.
         unsafe {
             DispatchQueue::main().exec_async_f(ptr::null_mut(), quit);
         }
 
-        extern "C" fn quit(_: *mut c_void) {
+        extern "C" fn stop_run_loop(_: *mut c_void) {
+            // SAFETY: The main run loop lives as long as the process.
+            unsafe { CFRunLoopStop(CFRunLoopGetMain()) };
+        }
+
+        extern "C" fn terminate(_: *mut c_void) {
             guarded!((), {
                 unsafe {
                     let app: *mut AnyObject = msg_send![class!(NSApplication), sharedApplication];
@@ -921,12 +960,18 @@ impl Platform for MacPlatform {
     }
 
     fn active_window(&self) -> Option<AnyWindowHandle> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         MacWindow::active_window(self.1)
     }
 
     // Returns the windows ordered front-to-back, meaning that the active
     // window is the first one in the returned vec.
     fn window_stack(&self) -> Option<Vec<AnyWindowHandle>> {
+        if self.0.lock().headless_windows.is_some() {
+            return None;
+        }
         Some(MacWindow::ordered_windows())
     }
 
@@ -935,6 +980,12 @@ impl Platform for MacPlatform {
         handle: AnyWindowHandle,
         options: WindowParams,
     ) -> Result<Box<dyn PlatformWindow>> {
+        // Read before locking: AppKit can call back into the platform.
+        let appearance = self.window_appearance();
+        if let Some(windows) = &self.0.lock().headless_windows {
+            return Ok(windows.open(options, appearance));
+        }
+
         // Native popups are not implemented on macOS yet. Rejecting lets callers fall back to
         // gpui's in-window popovers.
         if let WindowKind::AnchoredPopup(_) = options.kind {
@@ -1451,32 +1502,27 @@ impl Platform for MacPlatform {
         self.0.lock().clipboard_image_preferences = preferences;
     }
 
-    fn read_from_clipboard(&self) -> Option<ClipboardItem> {
+    fn read_clipboard(&self, kind: ClipboardKind) -> Option<ClipboardItem> {
         let state = self.0.lock();
-        state
-            .general_pasteboard
-            .as_ref()?
-            .read(&state.clipboard_image_preferences)
-    }
-
-    fn write_to_clipboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.general_pasteboard {
-            pasteboard.write(item);
+        match kind {
+            ClipboardKind::Standard => state
+                .general_pasteboard
+                .as_ref()?
+                .read(&state.clipboard_image_preferences),
+            ClipboardKind::Find => state
+                .find_pasteboard
+                .as_ref()?
+                .read(&ClipboardImagePreferences::default()),
         }
     }
 
-    fn read_from_find_pasteboard(&self) -> Option<ClipboardItem> {
+    fn write_clipboard(&self, kind: ClipboardKind, item: ClipboardItem) {
         let state = self.0.lock();
-        state
-            .find_pasteboard
-            .as_ref()?
-            .read(&ClipboardImagePreferences::default())
-    }
-
-    fn write_to_find_pasteboard(&self, item: ClipboardItem) {
-        let state = self.0.lock();
-        if let Some(pasteboard) = &state.find_pasteboard {
+        let pasteboard = match kind {
+            ClipboardKind::Standard => &state.general_pasteboard,
+            ClipboardKind::Find => &state.find_pasteboard,
+        };
+        if let Some(pasteboard) = pasteboard {
             pasteboard.write(item);
         }
     }
@@ -1682,12 +1728,7 @@ extern "C-unwind" fn should_handle_reopen(
 extern "C-unwind" fn will_terminate(this: &AnyObject, _: Sel, _: *mut AnyObject) {
     guarded!((), {
         let platform = unsafe { get_mac_platform(this) };
-        let mut lock = platform.0.lock();
-        if let Some(mut callback) = lock.quit.take() {
-            drop(lock);
-            callback();
-            platform.0.lock().quit.get_or_insert(callback);
-        }
+        platform.run_quit_callback();
     })
 }
 

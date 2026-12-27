@@ -5,7 +5,7 @@
 
 #![cfg_attr(target_family = "wasm", no_main)]
 
-use web_time::Instant;
+use gpui_scheduler::Instant;
 
 use gpui::{
     App, Bounds, Context, Entity, MouseButton, MouseDownEvent, Pixels, Point, ResizeEdge,

@@ -149,6 +149,21 @@ no gana nada (24,0 / 27,8 / 30,6 ms): un commit en el tick tarda unos 19 ms en v
 - Un overlay sin cambios visibles no pinta ni despierta al display link. Lo que más CPU ahorra es comparar el modelo ya formateado
   (`PartialEq`) antes de `cx.notify()`. Ejemplo: `PfOverlay` en `flutter_gpui_lab`.
 
+## Fusión con upstream (2026-12-27)
+`main` (dae5f999) fusionado en `paceforge/main` con un merge, no un rebase, para conservar los hashes de la tabla. Lo que cambia en los parches:
+
+- P9: upstream ahora espera dentro de `open_window`. Esa espera pasa por `outliving_app()`, para que soltar la `App` la cancele sin panic.
+- Modo embebido: upstream separó el modo headless en macOS (`HeadlessWindows`). `MacPlatformMode` convive con él: `Embedded` nunca crea ventanas headless.
+- P5: el `cursor_update` nuevo de upstream consulta el estado de la ventana dentro de `guarded!`.
+- P10: la ventana de test guarda `frame_callback_pending` para el dibujo temprano.
+
+Comprobado en este Mac: `cargo test --workspace` → 1.472 ok y 7 fallos de `gpui_visual_tests` (`fonts` e `invariants`), porque falta la fuente
+CJK (`crates/gpui_visual_tests/fonts/fetch-cjk-font.sh` la descarga). Clippy del workspace verde; para Windows, con `cargo xwin` y sin
+manifiesto, compila. El ejemplo `overlay` sigue vivo a los 6 s. Linux, iOS y web sin compilar (faltan los targets). Windows, pendiente de QA.
+
+gpui-kit usa API de GPUI main que no está en 0.3.0 (`ScrollDelta::Pages`, `BgraImage`), así que ya no compila contra el GPUI publicado.
+En los dos repos, los tests entregan los frames a mano (`run_frame`, `run_until_parked_with_frame`): GPUI main ya no redibuja solo.
+
 ## Notas de rebase
 - P5 en macOS no tiene un punto de entrada común: ≈100 métodos de AppKit van envueltos a mano con `guarded!`.
   Ese envoltorio reindenta los cuerpos, así que al rebasar se revisan los conflictos con `git diff -w`; casi todos son espacios.
