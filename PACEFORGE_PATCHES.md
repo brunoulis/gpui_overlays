@@ -157,8 +157,9 @@ no gana nada (24,0 / 27,8 / 30,6 ms): un commit en el tick tarda unos 19 ms en v
 - P5: el `cursor_update` nuevo de upstream consulta el estado de la ventana dentro de `guarded!`.
 - P10: la ventana de test guarda `frame_callback_pending` para el dibujo temprano.
 
-Comprobado en este Mac: `cargo test --workspace` → 1.472 ok y 7 fallos de `gpui_visual_tests` (`fonts` e `invariants`), porque falta la fuente
-CJK (`crates/gpui_visual_tests/fonts/fetch-cjk-font.sh` la descarga). Clippy del workspace verde; para Windows, con `cargo xwin` y sin
+Comprobado en este Mac: `cargo test --workspace` → 1.472 ok y 7 fallos de `gpui_visual_tests` (`fonts` e `invariants`) porque faltaba la
+fuente CJK. Tras descargarla con `crates/gpui_visual_tests/fonts/fetch-cjk-font.sh`, los 16 tests de ese crate pasan. Git ignora la fuente:
+hay que descargarla en cada worktree. Clippy del workspace verde; para Windows, con `cargo xwin` y sin
 manifiesto, compila. El ejemplo `overlay` sigue vivo a los 6 s. Linux, iOS y web sin compilar (faltan los targets). Windows, pendiente de QA.
 
 gpui-kit usa API de GPUI main que no está en 0.3.0 (`ScrollDelta::Pages`, `BgraImage`), así que ya no compila contra el GPUI publicado.
